@@ -159,7 +159,6 @@ def _fixed_k1_supported(config: BKConfig) -> bool:
 
     return (
         _persistent_k1_supported(config)
-        and config.RPOINTS == 100
         and config.RINTPOINTS == 85
         and config.THETAINTPOINTS == 85
         and config.INTACCURACY == 0.001
@@ -339,7 +338,7 @@ def rapidity_derivative_nlo(
         config.CUDA_FUSION
         and bounds.is_cuda
         and bounds.dtype is torch.float32
-        and config.RC_NLO is RunningCouplingNLO.SMALLEST_NLO
+        and config.RC_NLO in {RunningCouplingNLO.PARENT_NLO, RunningCouplingNLO.SMALLEST_NLO}
         and config.NF <= 3
     ):
         if regular_interpolator_N is None:
@@ -394,7 +393,7 @@ def rapidity_derivative_nlo(
             warmup_samples=max(2, config.MCINTPOINTS // 5),
             max_iterations=4,
             min_iterations=2,
-            epsrel=0.2,
+            epsrel=config.MCINTACCURACY,
             seed=seed,
             cuda_mask_fusion=config.CUDA_FUSION,
             cuda_weighted_function=cuda_weighted_function,
@@ -543,7 +542,7 @@ def _nlo_integrand(
         ).unbind()
 
     if cuda_fusion and config.RC_NLO is RunningCouplingNLO.SMALLEST_NLO:
-        if config.NF <= 3:
+        if config.NF <= 3 and not config.ACTIVE_NF:
             alpha_s = None
         else:
             alpha_s = _alpha_s(smallest_distance, config)
@@ -784,6 +783,8 @@ def _alpha_s(r: torch.Tensor, config: BKConfig) -> torch.Tensor:
         C2=config.C2,
         fixed=fixed,
         fixed_alpha_s=config.FIXED_AS,
+        active_nf=config.ACTIVE_NF,
+        nf_width=config.NF_WIDTH,
     )
 
 

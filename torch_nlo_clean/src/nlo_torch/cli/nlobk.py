@@ -58,6 +58,8 @@ def main(argv: list[str] | None = None) -> int:
         KINEMATICAL_CONSTRAINT=args.kinematical_constraint,
         EULER_METHOD=args.euler,
         C2=args.C2,
+        ACTIVE_NF=args.active_nf,
+        NF_WIDTH=args.nf_width,
     )
 
     if args.dndy:
@@ -100,6 +102,14 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--integration", choices=tuple(_INTEGRATION), default="vegas")
     parser.add_argument("--nf", type=int, choices=(0, 3, 5), default=3)
     parser.add_argument("--C2", type=float, default=1.0)
+    parser.add_argument(
+        "--active-nf",
+        action="store_true",
+        help="smooth nf=3->4->5 running coupling (charm/bottom thresholds)",
+    )
+    parser.add_argument(
+        "--nf-width", type=float, default=0.25, help="active-nf step width in ln r"
+    )
     parser.add_argument("--fixed-alpha-s", type=float, default=0.2)
     parser.add_argument("--Ksub", type=float, default=0.65)
     parser.add_argument("--minr", type=float, default=1e-6)

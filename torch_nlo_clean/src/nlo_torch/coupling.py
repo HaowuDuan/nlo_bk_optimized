@@ -16,11 +16,16 @@ def bk_alpha_s(
     C2: float = 1.0,
     fixed: bool = False,
     fixed_alpha_s: float = 0.2,
+    active_nf: bool = False,
+    nf_width: float = 0.25,
 ) -> torch.Tensor:
     """The coupling in ``BKSolver::Alphas``, including heavy-flavor thresholds."""
 
     if fixed:
         return torch.full_like(r, fixed_alpha_s)
+
+    if active_nf:
+        return active_nf_alpha_s(r, NC=NC, C2=C2, width=nf_width)
 
     if NF <= 3:
         return _smooth_alpha_s(r, NC=NC, Nf=NF, LambdaQCD=LambdaQCD, C2=C2)
@@ -78,6 +83,37 @@ def dis_alpha_s_smooth(
     return _smooth_alpha_s(r, NC=NC, Nf=Nf, LambdaQCD=LambdaQCD, C2=C2)
 
 
+# Thresholds and nf-matched Lambda values of the nlobk varying-flavour scheme
+# (alpha_s continuous at the thresholds, alpha_s(M_Z)=0.1184).
+ACTIVE_NF_MASSES = (1.3, 4.5)
+ACTIVE_NF_LAMBDAS = (0.146159, 0.122944, 0.0904389)
+
+
+def active_nf_alpha_s(
+    r: torch.Tensor,
+    *,
+    NC: float = 3.0,
+    C2: float = 1.0,
+    width: float = 0.25,
+) -> torch.Tensor:
+    """Smooth active-flavour coupling.
+
+    The smoothly frozen nf=3, 4, 5 couplings (each with its matched Lambda) are
+    blended with logistic weights in ``ln Q^2 = ln(4 C2 / r^2)`` centred on the
+    charm and bottom thresholds. ``width`` is the step width in ``ln r``; the
+    limit ``width -> 0`` gives the hard nlobk switch.
+    """
+
+    log_q2 = torch.log(4 * C2 / r.square())
+    alphas = [
+        _smooth_alpha_s(r, NC=NC, Nf=nf, LambdaQCD=lam, C2=C2)
+        for nf, lam in zip((3, 4, 5), ACTIVE_NF_LAMBDAS, strict=True)
+    ]
+    w_c = torch.sigmoid((log_q2 - 2 * math.log(ACTIVE_NF_MASSES[0])) / (2 * width))
+    w_b = torch.sigmoid((log_q2 - 2 * math.log(ACTIVE_NF_MASSES[1])) / (2 * width))
+    return (1 - w_c) * alphas[0] + w_c * ((1 - w_b) * alphas[1] + w_b * alphas[2])
+
+
 def _smooth_alpha_s(
     r: torch.Tensor,
     *,
@@ -97,4 +133,4 @@ def _smooth_alpha_s(
     return 1 / (b0 * log_arg)
 
 
-__all__ = ["bk_alpha_s", "dis_alpha_s_freeze", "dis_alpha_s_smooth"]
+__all__ = ["active_nf_alpha_s", "bk_alpha_s", "dis_alpha_s_freeze", "dis_alpha_s_smooth"]

@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from nlo_torch.bk.config import BKConfig
+from nlo_torch.bk.derivatives import _fixed_k1_supported
 from nlo_torch.bk.evolution import _fixed_rk23_step, _fixed_rk23_supported
 from nlo_torch.numerics.integration import VegasState, vegas
 
@@ -17,6 +18,13 @@ def test_fast_bk_settings_are_the_defaults() -> None:
     assert config.VEGAS_REUSE_GRID
     assert config.VEGAS_REUSE_WARMUP_FRACTION == 0.25
     assert not _fixed_rk23_supported(torch.tensor([0.1, 0.2]), config)
+
+
+@pytest.mark.parametrize("radial_intervals", [100, 499, 999])
+def test_fixed_k1_supports_arbitrary_coordinate_grid_sizes(
+    radial_intervals: int,
+) -> None:
+    assert _fixed_k1_supported(BKConfig(RPOINTS=radial_intervals))
 
 
 def test_fixed_rk23_uses_three_derivatives(monkeypatch: pytest.MonkeyPatch) -> None:

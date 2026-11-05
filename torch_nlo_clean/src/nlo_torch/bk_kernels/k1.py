@@ -167,6 +167,8 @@ def _alpha_s(r: torch.Tensor, config: BKConfig) -> torch.Tensor:
         C2=config.C2,
         fixed=fixed,
         fixed_alpha_s=config.FIXED_AS,
+        active_nf=config.ACTIVE_NF,
+        nf_width=config.NF_WIDTH,
     )
 
 

@@ -324,17 +324,17 @@ def vegas(
                             )
                         if (
                             absolute_weight.dtype is not bounds.dtype
-                            or regular_sum.dtype is not bounds.dtype
-                            or regular_square.dtype is not bounds.dtype
-                        ):
-                            raise TypeError("regular Vegas summaries must use the bounds dtype")
-                        if (
-                            sensitive_sum.dtype is not torch.float64
+                            or regular_sum.dtype is not torch.float64
+                            or regular_square.dtype is not torch.float64
+                            or sensitive_sum.dtype is not torch.float64
                             or sensitive_square.dtype is not torch.float64
                         ):
-                            raise TypeError("sensitive Vegas summaries must use float64")
-                        total = total + regular_sum
-                        total_square = total_square + regular_square
+                            raise TypeError(
+                                "mixed Vegas histogram weights must match the bounds dtype and "
+                                "all moments must use float64"
+                            )
+                        total = total.double() + regular_sum
+                        total_square = total_square.double() + regular_square
                         sensitive_total = sensitive_total + sensitive_sum
                         sensitive_total_square = sensitive_total_square + sensitive_square
                         if len(weighted_output) == 7:
@@ -509,10 +509,8 @@ def vegas(
 
         use_buffered_summary = cuda_buffered_summaries and not mixed_precision_iteration
         if mixed_precision_iteration:
-            # Convert the completed float64 regional sums exactly once, at the
-            # boundary where they are combined with the float32 regular region.
-            total = total + sensitive_total.float()
-            total_square = total_square + sensitive_total_square.float()
+            total = total + sensitive_total
+            total_square = total_square + sensitive_total_square
             estimate = total / iteration_samples
             sample_variance = (total_square - total.square() / iteration_samples).clamp_min(0) / (
                 iteration_samples - 1

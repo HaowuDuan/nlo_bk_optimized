@@ -99,6 +99,11 @@ class BKConfig:
     VEGAS_REUSE_GRID: bool = True
     # Refresh a reused grid with one quarter of the ordinary warmup.
     VEGAS_REUSE_WARMUP_FRACTION: float = 0.25
+    # Active-flavour running coupling: blend the nf=3,4,5 couplings with logistic
+    # steps of width NF_WIDTH (in ln r) at the charm and bottom thresholds.
+    # Only alpha_s uses the active nf; explicit Nf factors keep NF.
+    ACTIVE_NF: bool = False
+    NF_WIDTH: float = 0.25
 
     def __post_init__(self) -> None:
         if self.NF not in {0, 3, 5}:
@@ -115,6 +120,8 @@ class BKConfig:
             raise ValueError("DE_SOLVER_STEP must be positive")
         if self.C2 <= 0 or self.KSUB <= 0:
             raise ValueError("C2 and KSUB must be positive")
+        if self.NF_WIDTH <= 0:
+            raise ValueError("NF_WIDTH must be positive")
 
         fixed_LO = self.RC_LO is RunningCouplingLO.FIXED_LO
         fixed_NLO = self.RC_NLO is RunningCouplingNLO.FIXED_NLO

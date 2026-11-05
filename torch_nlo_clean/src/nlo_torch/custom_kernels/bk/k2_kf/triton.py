@@ -742,6 +742,8 @@ def smooth_alpha_s_fused(r: torch.Tensor, config: BKConfig) -> torch.Tensor:
 
     if not r.is_cuda or r.dtype is not torch.float32 or r.ndim != 1 or not r.is_contiguous():
         raise ValueError("the fused smooth BK coupling requires contiguous CUDA float32 values")
+    if config.ACTIVE_NF:
+        raise ValueError("the fused smooth BK coupling does not implement ACTIVE_NF")
     if config.NF > 3:
         raise ValueError("the fused smooth BK coupling supports NF <= 3")
 
