@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterator
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 import torch
 
@@ -17,8 +18,9 @@ from nlo_torch.bk.derivatives import (
     rapidity_derivative_nlo,
 )
 from nlo_torch.bk.initial_conditions import MV, ICDataFile
+from nlo_torch.bk.shared import SharedNLOState
+from nlo_torch.custom_kernels.bk.k1.extension import supports_native_k1_config
 from nlo_torch.dipole.table import DipoleTable
-from nlo_torch.numerics.integration import VegasState
 from nlo_torch.numerics.interpolation import LogLogSpline
 
 
@@ -35,24 +37,28 @@ def solve_bk(
     maxy: float,
     config: BKConfig = BKConfig(),
     *,
-    device: torch.device | str = "mps",
-    dtype: torch.dtype = torch.float32,
+    device: torch.device | str = "cpu",
+    dtype: torch.dtype = torch.float64,
     seed: int | None = None,
 ) -> DipoleTable:
     """Evolve through full output steps and return the final in-memory table."""
 
-    if isinstance(initial_condition, ICDataFile):
-        device = initial_condition.r.device
-        dtype = initial_condition.r.dtype
+    initial_condition, device = _master_initial_condition(initial_condition, device)
     config = _production_config(config, device, dtype)
-    r = _r_grid(config, device=device, dtype=dtype)
+    r = _r_grid(config, device=device, dtype=torch.float64)
     N = initial_condition.dipole_amplitude(r)
+    if config.FORCE_POSITIVE_N:
+        N = N.clamp(0, 1)
     table = DipoleTable(
         r=r,
-        y=torch.zeros(1, dtype=dtype, device=device),
+        y=torch.zeros(1, dtype=torch.float64, device=device),
         N=N.unsqueeze(0),
         x0=initial_condition.x0,
     )
+    if not math.isfinite(maxy) or maxy < 0:
+        raise ValueError("maxy must be finite and nonnegative")
+    if maxy == 0:
+        return table
     for table in _bk_steps(table, maxy, config, seed=seed):
         pass
     return table
@@ -62,24 +68,44 @@ def compute_dndy(
     initial_condition: MV | ICDataFile,
     config: BKConfig = BKConfig(),
     *,
-    device: torch.device | str = "mps",
-    dtype: torch.dtype = torch.float32,
+    device: torch.device | str = "cpu",
+    dtype: torch.dtype = torch.float64,
     seed: int | None = None,
 ) -> DNDYResult:
     """Return the source diagnostic columns at the initial rapidity."""
 
-    if isinstance(initial_condition, ICDataFile):
-        device = initial_condition.r.device
-        dtype = initial_condition.r.dtype
+    initial_condition, device = _master_initial_condition(initial_condition, device)
     config = _production_config(config, device, dtype)
-    r = _r_grid(config, device=device, dtype=dtype)
+    r = _r_grid(config, device=device, dtype=torch.float64)
     N = initial_condition.dipole_amplitude(r)
-    y = torch.zeros(1, dtype=dtype, device=device)
+    if config.FORCE_POSITIVE_N:
+        N = N.clamp(0, 1)
+    y = torch.zeros(1, dtype=torch.float64, device=device)
     history_N = N.unsqueeze(0)
     K1, K2_Kf = _derivative_components(y[0], N, r, y, history_N, config, seed=seed)
     keep = torch.arange(r.numel(), device=r.device) > 0
-    keep = keep & (N <= 0.99999)
     return DNDYResult(r=r[keep], K1=K1[keep], K2_Kf=K2_Kf[keep], N=N[keep])
+
+
+def _master_initial_condition(
+    initial_condition: MV | ICDataFile,
+    device: torch.device | str,
+) -> tuple[MV | ICDataFile, torch.device]:
+    """Load amplitudes in float64 before interpolation or the first RK stage."""
+    if isinstance(initial_condition, ICDataFile):
+        device = initial_condition.r.device
+    device = torch.device(device)
+    if device.type == "mps":
+        raise ValueError("float64 BK evolution requires --device cpu or cuda")
+    if isinstance(initial_condition, ICDataFile) and initial_condition.r.dtype is not torch.float64:
+        # Reload the source: casting already-rounded float32 N cannot recover S.
+        initial_condition = ICDataFile(
+            initial_condition.path,
+            x0=initial_condition.x0,
+            device=device,
+            dtype=torch.float64,
+        )
+    return initial_condition, device
 
 
 def _bk_steps(
@@ -88,6 +114,7 @@ def _bk_steps(
     config: BKConfig,
     *,
     seed: int | None,
+    shared_state: SharedNLOState | None = None,
 ) -> Iterator[DipoleTable]:
     r = table.r
     history_y = table.y
@@ -95,18 +122,17 @@ def _bk_steps(
     y = float(history_y[-1].item())
     N = history_N[-1]
     h = config.DE_SOLVER_STEP
-    vegas_states = (
-        {}
-        if config.VEGAS_REUSE_GRID
-        and config.CUDA_FUSION
-        and r.is_cuda
-        and r.dtype is torch.float32
-        and config.INTMETHOD_NLO is IntegrationMethod.VEGAS
-        else None
-    )
+    if (
+        shared_state is None
+        and config.INTMETHOD_NLO is IntegrationMethod.SHARED_SOBOL
+        and config.Order.has_nlo_kernels
+    ):
+        shared_state = SharedNLOState(seed=seed)
 
     while True:
-        nexty = y + config.DE_SOLVER_STEP
+        nexty = min(y + config.DE_SOLVER_STEP, maxy)
+        if shared_state is not None:
+            shared_state.set_epoch(y)
         if config.EULER_METHOD:
             dNdy = _evolve_derivative(
                 N,
@@ -116,21 +142,21 @@ def _bk_steps(
                 history_N,
                 config,
                 seed=seed,
-                vegas_states=vegas_states,
+                shared_state=shared_state,
             )
-            N = N + config.DE_SOLVER_STEP * dNdy
+            N = N + (nexty - y) * dNdy
             y = nexty
         elif _fixed_rk23_supported(r, config):
             N = _fixed_rk23_step(
                 N,
                 y,
-                config.DE_SOLVER_STEP,
+                nexty - y,
                 r,
                 history_y,
                 history_N,
                 config,
                 seed,
-                vegas_states=vegas_states,
+                shared_state=shared_state,
             )
             y = nexty
         else:
@@ -144,7 +170,7 @@ def _bk_steps(
                 history_N,
                 config,
                 seed,
-                vegas_states=vegas_states,
+                shared_state=shared_state,
             )
 
         if config.FORCE_POSITIVE_N:
@@ -164,16 +190,7 @@ def _production_config(
     device: torch.device | str,
     dtype: torch.dtype,
 ) -> BKConfig:
-    """Select the fastest validated production implementation automatically."""
-
-    selected_device = torch.device(device)
-    if selected_device.type == "cuda" and dtype is torch.float32:
-        return replace(
-            config,
-            CUDA_FUSION=True,
-            K1_FIXED=True,
-            K1_FIXED_REFINE=False,
-        )
+    """Preserve explicit backend choices; state precision is established separately."""
     return config
 
 
@@ -197,7 +214,7 @@ def _fixed_rk23_step(
     config: BKConfig,
     seed: int | None,
     *,
-    vegas_states: dict[int, VegasState] | None = None,
+    shared_state: SharedNLOState | None = None,
 ) -> torch.Tensor:
     """Apply one accepted GSL RK2(3) step using exactly three derivatives."""
 
@@ -209,7 +226,7 @@ def _fixed_rk23_step(
         history_N,
         config,
         seed=seed,
-        vegas_states=vegas_states,
+        shared_state=shared_state,
     )
     midpoint_N = N + 0.5 * step * K1
     K2 = _evolve_derivative(
@@ -220,7 +237,7 @@ def _fixed_rk23_step(
         history_N,
         config,
         seed=seed,
-        vegas_states=vegas_states,
+        shared_state=shared_state,
     )
     endpoint_N = N + step * (-K1 + 2.0 * K2)
     K3 = _evolve_derivative(
@@ -231,7 +248,7 @@ def _fixed_rk23_step(
         history_N,
         config,
         seed=seed,
-        vegas_states=vegas_states,
+        shared_state=shared_state,
     )
     return N + step * (K1 + 4.0 * K2 + K3) / 6.0
 
@@ -247,10 +264,19 @@ def _adaptive_rk2_to(
     config: BKConfig,
     seed: int | None,
     *,
-    vegas_states: dict[int, VegasState] | None = None,
+    shared_state: SharedNLOState | None = None,
 ) -> tuple[torch.Tensor, float, float]:
     while y < nexty:
-        step = min(h, nexty - y)
+        if shared_state is not None:
+            shared_state.set_epoch(y)
+        boundary = math.floor(y + 1e-10) + 1 if shared_state is not None else nexty
+        # Repeated output increments can put nexty a few ulps above an integer.
+        # Treat that output as the epoch boundary instead of taking a residual
+        # epsilon-sized step, which would also collapse h for the next interval.
+        boundary_tolerance = 8 * torch.finfo(r.dtype).eps * max(1.0, abs(nexty))
+        if abs(boundary - nexty) <= boundary_tolerance:
+            boundary = nexty
+        step = min(h, nexty - y, boundary - y)
         y_tensor = r.new_tensor(y)
         K1 = _evolve_derivative(
             N,
@@ -260,7 +286,7 @@ def _adaptive_rk2_to(
             history_N,
             config,
             seed=seed,
-            vegas_states=vegas_states,
+            shared_state=shared_state,
         )
         midpoint_N = N + 0.5 * step * K1
         K2 = _evolve_derivative(
@@ -271,7 +297,7 @@ def _adaptive_rk2_to(
             history_N,
             config,
             seed=seed,
-            vegas_states=vegas_states,
+            shared_state=shared_state,
         )
         full_step = N + step * K2
 
@@ -285,7 +311,7 @@ def _adaptive_rk2_to(
             history_N,
             config,
             seed=seed,
-            vegas_states=vegas_states,
+            shared_state=shared_state,
         )
         half_N = N + half_step * first_half_K2
         second_half_K1 = _evolve_derivative(
@@ -296,7 +322,7 @@ def _adaptive_rk2_to(
             history_N,
             config,
             seed=seed,
-            vegas_states=vegas_states,
+            shared_state=shared_state,
         )
         second_half_midpoint = half_N + 0.5 * half_step * second_half_K1
         second_half_K2 = _evolve_derivative(
@@ -307,7 +333,7 @@ def _adaptive_rk2_to(
             history_N,
             config,
             seed=seed,
-            vegas_states=vegas_states,
+            shared_state=shared_state,
         )
         two_half_steps = half_N + half_step * second_half_K2
 
@@ -335,7 +361,7 @@ def _evolve_derivative(
     config: BKConfig,
     *,
     seed: int | None,
-    vegas_states: dict[int, VegasState] | None = None,
+    shared_state: SharedNLOState | None = None,
 ) -> torch.Tensor:
     K1, K2_Kf = _derivative_components(
         rapidity,
@@ -345,7 +371,7 @@ def _evolve_derivative(
         history_N,
         config,
         seed=seed,
-        vegas_states=vegas_states,
+        shared_state=shared_state,
     )
     dNdy = K1 + K2_Kf
     return torch.where(torch.isfinite(dNdy), dNdy, torch.zeros_like(dNdy))
@@ -360,131 +386,69 @@ def _derivative_components(
     config: BKConfig,
     *,
     seed: int | None,
-    vegas_states: dict[int, VegasState] | None = None,
+    shared_state: SharedNLOState | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    (
-        interpolator_N,
-        interpolator_S,
-        sensitive_interpolator_N,
-        sensitive_interpolator_S,
-    ) = _mixed_evolution_interpolators(N, r, config)
-    K2_Kf = torch.zeros_like(N)
-    integration_bounds = (
-        nlo_vegas_bounds(r)
-        if config.Order.has_nlo_kernels and config.INTMETHOD_NLO is IntegrationMethod.VEGAS
-        else None
+    interpolator_N, interpolator_S, sensitive_N, sensitive_S = _mixed_evolution_interpolators(
+        N,
+        r,
+        config,
     )
-    use_batched_k1 = (
+    K1, K2_Kf = torch.zeros_like(N), torch.zeros_like(N)
+    native_k1 = (
+        config.CUDA_FUSION
+        and config.K1_FIXED
+        and r.is_cuda
+        and r.dtype is torch.float64
+        and supports_native_k1_config(config)
+    )
+    if native_k1:
+        from nlo_torch.custom_kernels.bk.k1.extension import k1_fixed_integrals64_cuda
+
+        K1[1:] = k1_fixed_integrals64_cuda(r[1:].contiguous(), interpolator_N, r, config)
+    elif (
         config.CUDA_FUSION
         and r.is_cuda
         and r.dtype is torch.float32
         and _persistent_k1_supported(config)
-    )
-    if use_batched_k1:
-        K1, active_index = _batched_k1_component(
-            N,
-            r,
-            interpolator_N,
-            config,
-            sensitive_interpolator_N=sensitive_interpolator_N,
+    ):
+        K1, _ = _batched_k1_component(
+            N, r, interpolator_N, config, sensitive_interpolator_N=sensitive_N
         )
-        if config.Order.has_nlo_kernels:
-            active_parents = active_index.detach().cpu().tolist()
-            for rind in active_parents:
-                nlo = rapidity_derivative_nlo(
-                    r[rind],
+    else:
+        for index in range(1, r.numel()):
+            K1[index] = rapidity_derivative_lo(
+                r[index],
+                interpolator_N,
+                r,
+                config,
+                rapidity=rapidity,
+                history_y=history_y,
+                history_N=history_N,
+            ).value
+    if config.Order.has_nlo_kernels:
+        if config.INTMETHOD_NLO is IntegrationMethod.SHARED_SOBOL:
+            if shared_state is None:
+                shared_state = SharedNLOState(seed=seed)
+                shared_state.set_epoch(float(rapidity))
+            grid64 = r.double()
+            spline64 = interpolator_S if r.dtype is torch.float64 else sensitive_S
+            if spline64 is None:
+                spline64 = LogLogSpline(grid64, (1 - N.double()).clamp(0, 1))
+            K2_Kf[1:] = shared_state.estimate(r[1:].double().contiguous(), grid64, spline64, config)
+        else:
+            # Explicit Vegas/Miser/multiple integration remains an independent reference.
+            bounds = nlo_vegas_bounds(r)
+            for index in range(1, r.numel()):
+                K2_Kf[index] = rapidity_derivative_nlo(
+                    r[index],
                     interpolator_S,
                     r,
                     config,
                     regular_interpolator_N=interpolator_N,
-                    sensitive_interpolator_S=sensitive_interpolator_S,
-                    vegas_state=(
-                        None
-                        if vegas_states is None
-                        else vegas_states.setdefault(rind, VegasState())
-                    ),
+                    sensitive_interpolator_S=sensitive_S,
                     seed=seed,
-                    integration_bounds=integration_bounds,
-                )
-                K2_Kf[rind] = nlo.value
-
-            if vegas_states is not None and seed is not None:
-                ready = [
-                    rind
-                    for rind in active_parents
-                    if vegas_states[rind].last_components is not None
-                ]
-                if ready:
-                    components = torch.stack(
-                        tuple(vegas_states[rind].last_components for rind in ready)
-                    )
-                    k1 = K1[ready].double()
-                    scale = k1.abs() + components[:, 0].abs() + components[:, 1].abs()
-                    net = k1 + components[:, 0] + components[:, 1]
-                    condition = scale / torch.maximum(net.abs(), 0.05 * scale)
-                    selected = [
-                        rind
-                        for rind, value in zip(ready, condition.tolist(), strict=True)
-                        if value >= 4.0 or float(N[rind]) > 0.9
-                    ]
-                    for rind in selected:
-                        values = [K2_Kf[rind]]
-                        replica_components = [vegas_states[rind].last_components]
-                        errors = [vegas_states[rind].last_error]
-                        for replica in range(1, 7):
-                            replica_state = VegasState()
-                            estimate = rapidity_derivative_nlo(
-                                r[rind],
-                                interpolator_S,
-                                r,
-                                config,
-                                regular_interpolator_N=interpolator_N,
-                                sensitive_interpolator_S=sensitive_interpolator_S,
-                                vegas_state=replica_state,
-                                seed=seed + 1_000 * replica,
-                                integration_bounds=integration_bounds,
-                            )
-                            values.append(estimate.value)
-                            replica_components.append(replica_state.last_components)
-                            errors.append(replica_state.last_error)
-                        K2_Kf[rind] = torch.stack(values).mean()
-                        vegas_states[rind].last_components = torch.stack(
-                            tuple(replica_components)
-                        ).mean(0)
-                        vegas_states[rind].last_error = (
-                            sum(error * error for error in errors) ** 0.5 / len(errors)
-                        )
-        return K1, K2_Kf
-
-    K1 = torch.zeros_like(N)
-    for rind in range(1, r.numel()):
-        if bool(N[rind] > 0.99999):
-            continue
-        lo = rapidity_derivative_lo(
-            r[rind],
-            interpolator_N,
-            r,
-            config,
-            rapidity=rapidity,
-            history_y=history_y,
-            history_N=history_N,
-        )
-        K1[rind] = lo.value
-        if config.Order.has_nlo_kernels:
-            nlo = rapidity_derivative_nlo(
-                r[rind],
-                interpolator_S,
-                r,
-                config,
-                regular_interpolator_N=interpolator_N,
-                sensitive_interpolator_S=sensitive_interpolator_S,
-                vegas_state=(
-                    None if vegas_states is None else vegas_states.setdefault(rind, VegasState())
-                ),
-                seed=seed,
-                integration_bounds=integration_bounds,
-            )
-            K2_Kf[rind] = nlo.value
+                    integration_bounds=bounds,
+                ).value
     return K1, K2_Kf
 
 
@@ -498,7 +462,8 @@ def _batched_k1_component(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute the production K1 radial component with shared CUDA launches."""
 
-    active_index = torch.nonzero(N[1:] <= 0.99999, as_tuple=False).flatten() + 1
+    # The lower grid endpoint remains the boundary point for both K1 and K2/Kf.
+    active_index = torch.arange(1, r.numel(), device=r.device)
     K1 = torch.zeros_like(N)
     if active_index.numel() > 0:
         parent_r = r[active_index]

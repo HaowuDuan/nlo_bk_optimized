@@ -1,5 +1,6 @@
 #include <cmath>
 #include <cfloat>
+#include <type_traits>
 #include <vector>
 
 #include <ATen/cuda/CUDAContext.h>
@@ -44,101 +45,6 @@ __device__ __forceinline__ float logaddexp(float left, float right) {
     return add_rn(maximum, log1pf(expf(-difference)));
 }
 
-
-// Active-flavour running coupling (disabled by default). When enabled, the
-// smoothly frozen nf=3,4,5 couplings with nf-matched Lambda are blended with
-// logistic steps in ln Q^2 = ln(scale_numerator / r^2) at the charm and bottom
-// thresholds. Set from the host with set_active_nf before kernel launches.
-struct ActiveNfConstants {
-    int enabled;
-    double log_charm_mass_squared;
-    double log_bottom_mass_squared;
-    double inverse_two_width;
-    double log_lambda_squared[3];
-    double b0[3];
-};
-
-__constant__ ActiveNfConstants active_nf_constants;
-
-__device__ __forceinline__ double active_nf_alpha_s64(
-    double distance,
-    double scale_numerator,
-    double log_mu0_term
-) {
-    const ActiveNfConstants& p = active_nf_constants;
-    const double log_q2 = log(scale_numerator / (distance * distance));
-    double alpha[3];
-    #pragma unroll
-    for (int index = 0; index < 3; ++index) {
-        const double right = 5.0 * (log_q2 - p.log_lambda_squared[index]);
-        const double maximum = fmax(log_mu0_term, right);
-        const double log_argument =
-            0.2 * (maximum + log1p(exp(-fabs(log_mu0_term - right))));
-        alpha[index] = 1.0 / (p.b0[index] * log_argument);
-    }
-    const double w_c =
-        1.0 / (1.0 + exp(-(log_q2 - p.log_charm_mass_squared) * p.inverse_two_width));
-    const double w_b =
-        1.0 / (1.0 + exp(-(log_q2 - p.log_bottom_mass_squared) * p.inverse_two_width));
-    return (1.0 - w_c) * alpha[0] + w_c * ((1.0 - w_b) * alpha[1] + w_b * alpha[2]);
-}
-
-__device__ __forceinline__ float active_nf_alpha_s32(
-    float distance,
-    float scale_numerator,
-    float log_mu0_term
-) {
-    const ActiveNfConstants& p = active_nf_constants;
-    const float log_q2 = logf(scale_numerator / (distance * distance));
-    float alpha[3];
-    #pragma unroll
-    for (int index = 0; index < 3; ++index) {
-        const float right =
-            5.0f * (log_q2 - static_cast<float>(p.log_lambda_squared[index]));
-        const float maximum = fmaxf(log_mu0_term, right);
-        const float log_argument =
-            0.2f * (maximum + log1pf(expf(-fabsf(log_mu0_term - right))));
-        alpha[index] = 1.0f / (static_cast<float>(p.b0[index]) * log_argument);
-    }
-    const float inverse_two_width = static_cast<float>(p.inverse_two_width);
-    const float w_c = 1.0f / (1.0f + expf(
-        -(log_q2 - static_cast<float>(p.log_charm_mass_squared)) * inverse_two_width));
-    const float w_b = 1.0f / (1.0f + expf(
-        -(log_q2 - static_cast<float>(p.log_bottom_mass_squared)) * inverse_two_width));
-    return (1.0f - w_c) * alpha[0] + w_c * ((1.0f - w_b) * alpha[1] + w_b * alpha[2]);
-}
-
-void set_active_nf(
-    bool enabled,
-    double charm_mass,
-    double bottom_mass,
-    double width,
-    double lambda3,
-    double lambda4,
-    double lambda5,
-    double nc
-) {
-    TORCH_CHECK(!enabled || width > 0, "active-nf width must be positive");
-    ActiveNfConstants host{};
-    host.enabled = enabled ? 1 : 0;
-    host.log_charm_mass_squared = 2.0 * std::log(charm_mass);
-    host.log_bottom_mass_squared = 2.0 * std::log(bottom_mass);
-    host.inverse_two_width = enabled ? 1.0 / (2.0 * width) : 0.0;
-    const double lambdas[3] = {lambda3, lambda4, lambda5};
-    for (int index = 0; index < 3; ++index) {
-        host.log_lambda_squared[index] = 2.0 * std::log(lambdas[index]);
-        host.b0[index] = (11.0 * nc - 2.0 * (3 + index)) / (12.0 * M_PI);
-    }
-    C10_CUDA_CHECK(cudaMemcpyToSymbolAsync(
-        active_nf_constants,
-        &host,
-        sizeof(host),
-        0,
-        cudaMemcpyHostToDevice,
-        at::cuda::getCurrentCUDAStream()
-    ));
-}
-
 __device__ __forceinline__ float smooth_alpha_s(
     float r,
     float b0,
@@ -146,9 +52,6 @@ __device__ __forceinline__ float smooth_alpha_s(
     float scale_numerator,
     float log_mu0_term
 ) {
-    if (active_nf_constants.enabled) {
-        return active_nf_alpha_s32(r, scale_numerator, log_mu0_term);
-    }
     const float r_square = multiply_rn(r, r);
     const float scale_denominator = multiply_rn(r_square, lambda_squared);
     const float scale = multiply_rn(reciprocal_rn(scale_denominator), scale_numerator);
@@ -645,9 +548,6 @@ __device__ __forceinline__ double smooth_alpha_s64(
     double scale_numerator,
     double log_mu0_term
 ) {
-    if (active_nf_constants.enabled) {
-        return active_nf_alpha_s64(r, scale_numerator, log_mu0_term);
-    }
     const double scale = scale_numerator / (r * r * lambda_squared);
     const double left = log_mu0_term;
     const double right = 5.0 * log(scale);
@@ -662,49 +562,13 @@ struct NLOIntegrand64 {
     double kf;
 };
 
-// S = 1 - N from a log-log spline of N (S=1 below the grid, S=0 above it).
-__device__ __forceinline__ double s_from_n_spline64(
-    double value,
-    const double* __restrict__ r_grid,
-    const double* __restrict__ log_grid,
-    const double* __restrict__ a,
-    const double* __restrict__ b,
-    const double* __restrict__ c,
-    const double* __restrict__ d,
-    int grid_points
-) {
-    const double minimum_r = r_grid[0];
-    const double maximum_r = r_grid[grid_points - 1];
-    if (value < minimum_r) {
-        return 1.0;
-    }
-    if (value > maximum_r) {
-        return 0.0;
-    }
-    const double log_r = log(value);
-    int lower = 0;
-    int upper = grid_points;
-    while (lower < upper) {
-        const int middle = (lower + upper) / 2;
-        if (log_r >= log_grid[middle]) {
-            lower = middle + 1;
-        } else {
-            upper = middle;
-        }
-    }
-    const int interval = max(0, min(grid_points - 2, lower - 1));
-    const double dx = log_r - log_grid[interval];
-    const double log_n =
-        a[interval] + dx * (b[interval] + dx * (c[interval] + dx * d[interval]));
-    const double result = -expm1(fmin(log_n, 0.0));
-    return isfinite(result) ? fmin(fmax(result, 0.0), 1.0) : 0.0;
-}
-
-template <bool parent_coupling, bool s_from_n = false>
-__device__ __forceinline__ NLOIntegrand64 bk_nlo_value64(
+template <bool parent_coupling>
+__device__ __forceinline__ NLOIntegrand64 bk_nlo_log_integrand_value64(
     double r,
-    const Geometry64& geometry,
-    double jacobian,
+    double log_z,
+    double log_z2,
+    double theta_z,
+    double theta_z2,
     const double* __restrict__ r_grid,
     const double* __restrict__ log_grid,
     const double* __restrict__ a,
@@ -719,24 +583,26 @@ __device__ __forceinline__ NLOIntegrand64 bk_nlo_value64(
     double coupling_b0,
     double coupling_lambda_squared,
     double coupling_scale_numerator,
-    double coupling_log_mu0_term,
-    double fixed_alpha = 0.0
+    double coupling_log_mu0_term
 ) {
-    const double S_X = s_from_n
-        ? s_from_n_spline64(geometry.X, r_grid, log_grid, a, b, c, d, grid_points)
-        : loglog_spline64(geometry.X, r_grid, log_grid, a, b, c, d, grid_points);
-    const double S_Y = s_from_n
-        ? s_from_n_spline64(geometry.Y, r_grid, log_grid, a, b, c, d, grid_points)
-        : loglog_spline64(geometry.Y, r_grid, log_grid, a, b, c, d, grid_points);
-    const double S_X2 = s_from_n
-        ? s_from_n_spline64(geometry.X2, r_grid, log_grid, a, b, c, d, grid_points)
-        : loglog_spline64(geometry.X2, r_grid, log_grid, a, b, c, d, grid_points);
-    const double S_Y2 = s_from_n
-        ? s_from_n_spline64(geometry.Y2, r_grid, log_grid, a, b, c, d, grid_points)
-        : loglog_spline64(geometry.Y2, r_grid, log_grid, a, b, c, d, grid_points);
-    const double S_z_m_z2 = s_from_n
-        ? s_from_n_spline64(geometry.z_m_z2, r_grid, log_grid, a, b, c, d, grid_points)
-        : loglog_spline64(geometry.z_m_z2, r_grid, log_grid, a, b, c, d, grid_points);
+    const double z = exp(log_z);
+    const double z2 = exp(log_z2);
+    const Geometry64 geometry = nlo_geometry64(r, z, theta_z, z2, theta_z2);
+    const double S_X = loglog_spline64(
+        geometry.X, r_grid, log_grid, a, b, c, d, grid_points
+    );
+    const double S_Y = loglog_spline64(
+        geometry.Y, r_grid, log_grid, a, b, c, d, grid_points
+    );
+    const double S_X2 = loglog_spline64(
+        geometry.X2, r_grid, log_grid, a, b, c, d, grid_points
+    );
+    const double S_Y2 = loglog_spline64(
+        geometry.Y2, r_grid, log_grid, a, b, c, d, grid_points
+    );
+    const double S_z_m_z2 = loglog_spline64(
+        geometry.z_m_z2, r_grid, log_grid, a, b, c, d, grid_points
+    );
     const NLOKernels64 kernels = nlo_kernels64(
         r, geometry, log(geometry.ratio), log(geometry.ratio_swap), nf, nc
     );
@@ -765,269 +631,20 @@ __device__ __forceinline__ NLOIntegrand64 bk_nlo_value64(
         kf_result = -fermion;
     }
     const double coupling_distance = parent_coupling ? r : geometry.smallest_distance;
-    const double alpha_s = fixed_alpha > 0.0
-        ? fixed_alpha
-        : smooth_alpha_s64(
-              coupling_distance,
-              coupling_b0,
-              coupling_lambda_squared,
-              coupling_scale_numerator,
-              coupling_log_mu0_term
-          );
+    const double alpha_s = smooth_alpha_s64(
+        coupling_distance,
+        coupling_b0,
+        coupling_lambda_squared,
+        coupling_scale_numerator,
+        coupling_log_mu0_term
+    );
     const double scale = (alpha_s * nc) * (alpha_s * nc) /
-        normalization_denominator * jacobian;
+        normalization_denominator * exp(2.0 * log_z + 2.0 * log_z2);
     k2_result *= scale;
     kf_result *= scale;
     k2_result = !geometry.invalid && isfinite(k2_result) ? k2_result : 0.0;
     kf_result = !geometry.invalid && isfinite(kf_result) ? kf_result : 0.0;
     return {k2_result + kf_result, k2_result, kf_result};
-}
-
-template <bool parent_coupling>
-__device__ __forceinline__ NLOIntegrand64 bk_nlo_log_integrand_value64(
-    double r,
-    double log_z,
-    double log_z2,
-    double theta_z,
-    double theta_z2,
-    const double* __restrict__ r_grid,
-    const double* __restrict__ log_grid,
-    const double* __restrict__ a,
-    const double* __restrict__ b,
-    const double* __restrict__ c,
-    const double* __restrict__ d,
-    int grid_points,
-    double nf,
-    double nc,
-    bool symmetrize,
-    double normalization_denominator,
-    double coupling_b0,
-    double coupling_lambda_squared,
-    double coupling_scale_numerator,
-    double coupling_log_mu0_term
-) {
-    const double z = exp(log_z);
-    const double z2 = exp(log_z2);
-    const Geometry64 geometry = nlo_geometry64(r, z, theta_z, z2, theta_z2);
-    return bk_nlo_value64<parent_coupling>(
-        r, geometry, exp(2.0 * log_z + 2.0 * log_z2), r_grid, log_grid, a, b, c, d,
-        grid_points, nf, nc, symmetrize, normalization_denominator, coupling_b0,
-        coupling_lambda_squared, coupling_scale_numerator, coupling_log_mu0_term
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Shared-point K2+Kf estimator (all parents at once, float64 throughout).
-// Every parent uses the same unit points u in [0,1)^4 and the same importance
-// grid, in coordinates relative to the parent: (ln rho1, ln rho2, phi1, phi2)
-// with ln rho in [ln r + window_lower, ln r + window_lower + window_width].
-// Each daughter point is placed around either end of the parent dipole
-// (z = rho e^{i phi} or z = r - rho e^{i phi}); all four combinations are
-// evaluated for every u and weighted by the equal-share mixture density, which
-// keeps the estimate unbiased while adding points near both ends.
-// ---------------------------------------------------------------------------
-__device__ __forceinline__ Geometry64 nlo_geometry_cartesian64(
-    double r, double zx, double zy, double z2x, double z2y
-) {
-    const double X = hypot(r - zx, zy);
-    const double Y = hypot(zx, zy);
-    const double X2 = hypot(r - z2x, z2y);
-    const double Y2 = hypot(z2x, z2y);
-    const double z_m_z2 = hypot(zx - z2x, zy - z2y);
-    const bool invalid = X < 1e-20 || Y < 1e-20 || X2 < 1e-20 || Y2 < 1e-20 || z_m_z2 < 1e-20;
-    const double safe_X = invalid ? 1.0 : X;
-    const double safe_Y = invalid ? 1.0 : Y;
-    const double safe_X2 = invalid ? 1.0 : X2;
-    const double safe_Y2 = invalid ? 1.0 : Y2;
-    const double safe_z_m_z2 = invalid ? 1.0 : z_m_z2;
-    const double smallest_distance = fmin(
-        fmin(fmin(r, safe_X), safe_Y),
-        fmin(fmin(safe_X2, safe_Y2), safe_z_m_z2)
-    );
-    const double numerator = safe_X * safe_Y2;
-    const double denominator = safe_X2 * safe_Y;
-    return {
-        safe_X, safe_Y, safe_X2, safe_Y2, safe_z_m_z2, smallest_distance,
-        numerator / denominator, denominator / numerator, invalid,
-    };
-}
-
-// Density of the grid map in (x_radial, x_angle) for one daughter point
-// (radial dimension `rd`, angular dimension `ad`), zero outside the window.
-__device__ __forceinline__ double shared_grid_density64(
-    const double* __restrict__ edges,
-    int rd,
-    int ad,
-    double log_rho,
-    double phi,
-    double radial_lower,
-    double radial_width
-) {
-    const double ur = (log_rho - radial_lower) / radial_width;
-    if (!(ur >= 0.0 && ur < 1.0)) {
-        return 0.0;
-    }
-    const double ua = phi / (2.0 * M_PI);
-    double density = 1.0;
-    const double us[2] = {ur, ua};
-    const int dims[2] = {rd, ad};
-    const double widths[2] = {radial_width, 2.0 * M_PI};
-#pragma unroll
-    for (int k = 0; k < 2; ++k) {
-        const double* e = edges + dims[k] * 33;
-        int lo = 0;
-        int hi = 32;
-        while (hi - lo > 1) {
-            const int mid = (lo + hi) / 2;
-            if (us[k] >= e[mid]) {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        density /= widths[k] * 32.0 * (e[lo + 1] - e[lo]);
-    }
-    return density;
-}
-
-// Cartesian density (per d^2 z) of the two-centre mixture for one daughter point.
-__device__ __forceinline__ double shared_point_density64(
-    const double* __restrict__ edges,
-    int rd,
-    int ad,
-    double r,
-    double zx,
-    double zy,
-    double radial_lower,
-    double radial_width
-) {
-    const double rho0 = hypot(zx, zy);
-    double phi0 = atan2(zy, zx);
-    phi0 = phi0 < 0.0 ? phi0 + 2.0 * M_PI : phi0;
-    const double rho1 = hypot(r - zx, zy);
-    double phi1 = atan2(-zy, r - zx);
-    phi1 = phi1 < 0.0 ? phi1 + 2.0 * M_PI : phi1;
-    const double p0 = rho0 > 0.0
-        ? shared_grid_density64(edges, rd, ad, log(rho0), phi0, radial_lower, radial_width) /
-            (rho0 * rho0)
-        : 0.0;
-    const double p1 = rho1 > 0.0
-        ? shared_grid_density64(edges, rd, ad, log(rho1), phi1, radial_lower, radial_width) /
-            (rho1 * rho1)
-        : 0.0;
-    return 0.5 * (p0 + p1);
-}
-
-template <bool parent_coupling, bool two_centres, bool s_from_n>
-__global__ void bk_nlo_shared_estimates64_kernel(
-    const double* __restrict__ parents,
-    const double* __restrict__ unit_points,
-    const double* __restrict__ edges,
-    const double* __restrict__ s_r_grid,
-    const double* __restrict__ s_log_grid,
-    const double* __restrict__ s_a,
-    const double* __restrict__ s_b,
-    const double* __restrict__ s_c,
-    const double* __restrict__ s_d,
-    double* __restrict__ sums,
-    float* __restrict__ sample_weights,
-    int samples,
-    int grid_points,
-    bool all_placements,
-    double window_lower,
-    double window_width,
-    double nf,
-    double nc,
-    bool symmetrize,
-    double normalization_denominator,
-    double coupling_b0,
-    double coupling_lambda_squared,
-    double coupling_scale_numerator,
-    double coupling_log_mu0_term,
-    double fixed_alpha
-) {
-    const int parent = blockIdx.y;
-    const int sample = blockIdx.x * blockDim.x + threadIdx.x;
-    __shared__ double block_sum[3][128];
-    double total = 0.0;
-    double k2_total = 0.0;
-    double kf_total = 0.0;
-    if (sample < samples) {
-        const double r = parents[parent];
-        const double radial_lower = log(r) + window_lower;
-        double x[4];
-#pragma unroll
-        for (int dimension = 0; dimension < 4; ++dimension) {
-            const double u = unit_points[static_cast<int64_t>(sample) * 4 + dimension];
-            const int bin = min(static_cast<int>(u * 32.0), 31);
-            const double* e = edges + dimension * 33;
-            const double y = e[bin] + (e[bin + 1] - e[bin]) * (u * 32.0 - bin);
-            x[dimension] = dimension < 2 ? radial_lower + window_width * y : 2.0 * M_PI * y;
-        }
-        const double rho1 = exp(x[0]);
-        const double rho2 = exp(x[1]);
-        const double c1 = cos(x[2]);
-        const double s1 = sin(x[2]);
-        const double c2 = cos(x[3]);
-        const double s2 = sin(x[3]);
-        // all_placements: every point is evaluated in all four placements (4 evaluations);
-        // otherwise point k uses placement k mod 4 only (1 evaluation per point).
-        const int channels = two_centres && all_placements ? 4 : 1;
-        const int first_channel = two_centres && !all_placements ? (sample & 3) : 0;
-        for (int channel = first_channel; channel < first_channel + channels; ++channel) {
-            const bool flip1 = channel & 1;
-            const bool flip2 = channel & 2;
-            const double zx = flip1 ? r - rho1 * c1 : rho1 * c1;
-            const double zy = flip1 ? -rho1 * s1 : rho1 * s1;
-            const double z2x = flip2 ? r - rho2 * c2 : rho2 * c2;
-            const double z2y = flip2 ? -rho2 * s2 : rho2 * s2;
-            double density;
-            if (two_centres) {
-                density = shared_point_density64(edges, 0, 2, r, zx, zy, radial_lower, window_width) *
-                    shared_point_density64(edges, 1, 3, r, z2x, z2y, radial_lower, window_width);
-            } else {
-                density = shared_grid_density64(edges, 0, 2, x[0], x[2], radial_lower, window_width) /
-                        (rho1 * rho1) *
-                    shared_grid_density64(edges, 1, 3, x[1], x[3], radial_lower, window_width) /
-                        (rho2 * rho2);
-            }
-            if (!(density > 0.0)) {
-                continue;
-            }
-            const Geometry64 geometry = nlo_geometry_cartesian64(r, zx, zy, z2x, z2y);
-            const NLOIntegrand64 value = bk_nlo_value64<parent_coupling, s_from_n>(
-                r, geometry, 1.0, s_r_grid, s_log_grid, s_a, s_b, s_c, s_d, grid_points,
-                nf, nc, symmetrize, normalization_denominator, coupling_b0,
-                coupling_lambda_squared, coupling_scale_numerator, coupling_log_mu0_term, fixed_alpha
-            );
-            const double weight = 1.0 / (density * channels);
-            total += value.total * weight;
-            k2_total += value.k2 * weight;
-            kf_total += value.kf * weight;
-        }
-        if (sample_weights != nullptr) {
-            sample_weights[static_cast<int64_t>(parent) * samples + sample] =
-                static_cast<float>(fabs(total));
-        }
-    }
-    block_sum[0][threadIdx.x] = total;
-    block_sum[1][threadIdx.x] = k2_total;
-    block_sum[2][threadIdx.x] = kf_total;
-    __syncthreads();
-#pragma unroll
-    for (int offset = 64; offset > 0; offset /= 2) {
-        if (threadIdx.x < offset) {
-            block_sum[0][threadIdx.x] += block_sum[0][threadIdx.x + offset];
-            block_sum[1][threadIdx.x] += block_sum[1][threadIdx.x + offset];
-            block_sum[2][threadIdx.x] += block_sum[2][threadIdx.x + offset];
-        }
-        __syncthreads();
-    }
-    if (threadIdx.x == 0) {
-        atomicAdd(&sums[parent * 3 + 0], block_sum[0][0]);
-        atomicAdd(&sums[parent * 3 + 1], block_sum[1][0]);
-        atomicAdd(&sums[parent * 3 + 2], block_sum[2][0]);
-    }
 }
 
 template <bool parent_coupling>
@@ -1228,8 +845,8 @@ __global__ void bk_nlo_vegas_region_totals_kernel(
     __shared__ double k2_sum[512];
     __shared__ double kf_sum[512];
     const int index = threadIdx.x;
-    regular_sum[index] = index < blocks ? regular_block_sum[index] : 0.0F;
-    regular_square[index] = index < blocks ? regular_block_square[index] : 0.0F;
+    regular_sum[index] = index < blocks ? regular_block_sum[index] : 0.0;
+    regular_square[index] = index < blocks ? regular_block_square[index] : 0.0;
     sensitive_sum[index] = index < blocks ? sensitive_block_sum[index] : 0.0;
     sensitive_square[index] = index < blocks ? sensitive_block_square[index] : 0.0;
     k2_sum[index] = index < blocks ? k2_block_sum[index] : 0.0;
@@ -1365,67 +982,69 @@ std::vector<torch::Tensor> bk_nlo_mixed_vegas_summaries(
     const int samples = static_cast<int>(random.size(0));
     const int blocks = (samples + threads - 1) / threads;
     auto absolute_weight = torch::empty({samples}, random.options());
-    auto regular_block_sum = torch::empty(
+    auto regular_block_sum = torch::empty({blocks}, random.options().dtype(torch::kFloat64));
+    auto regular_block_square = torch::empty_like(regular_block_sum);
+    auto sensitive_block_sum = torch::empty(
         {blocks}, random.options().dtype(torch::kFloat64)
     );
-    auto regular_block_square = torch::empty_like(regular_block_sum);
-    auto sensitive_block_sum = torch::empty_like(regular_block_sum);
     auto sensitive_block_square = torch::empty_like(sensitive_block_sum);
     auto k2_block_sum = torch::empty_like(sensitive_block_sum);
     auto kf_block_sum = torch::empty_like(sensitive_block_sum);
     auto regular_sum = torch::empty({}, random.options().dtype(torch::kFloat64));
     auto regular_square = torch::empty_like(regular_sum);
-    auto sensitive_sum = torch::empty_like(regular_sum);
+    auto sensitive_sum = torch::empty({}, random.options().dtype(torch::kFloat64));
     auto sensitive_square = torch::empty_like(sensitive_sum);
     auto k2_sum = torch::empty_like(sensitive_sum);
     auto kf_sum = torch::empty_like(sensitive_sum);
     const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-    #define LAUNCH_BK_NLO_SUMMARIES(PARENT_COUPLING)                                      \
-        bk_nlo_vegas_region_summaries_kernel<PARENT_COUPLING><<<blocks, threads, 0, stream>>>( \
-            r.data_ptr<float>(),                                                          \
-            edges.data_ptr<float>(),                                                      \
-            bounds_lower.data_ptr<float>(),                                               \
-            bounds_width.data_ptr<float>(),                                               \
-            bin_index.data_ptr<int64_t>(),                                                \
-            random.data_ptr<float>(),                                                     \
-            volume.data_ptr<float>(),                                                     \
-            r_grid.data_ptr<float>(),                                                     \
-            log_grid.data_ptr<float>(),                                                   \
-            a.data_ptr<float>(),                                                          \
-            b.data_ptr<float>(),                                                          \
-            c.data_ptr<float>(),                                                          \
-            d.data_ptr<float>(),                                                          \
-            r_grid64.data_ptr<double>(),                                                  \
-            log_grid64.data_ptr<double>(),                                                \
-            a64.data_ptr<double>(),                                                       \
-            b64.data_ptr<double>(),                                                       \
-            c64.data_ptr<double>(),                                                       \
-            d64.data_ptr<double>(),                                                       \
-            absolute_weight.data_ptr<float>(),                                            \
-            regular_block_sum.data_ptr<double>(),                                         \
-            regular_block_square.data_ptr<double>(),                                      \
-            sensitive_block_sum.data_ptr<double>(),                                       \
-            sensitive_block_square.data_ptr<double>(),                                    \
-            k2_block_sum.data_ptr<double>(),                                              \
-            kf_block_sum.data_ptr<double>(),                                              \
-            samples,                                                                      \
-            r_grid64.numel(),                                                             \
-            static_cast<float>(sensitive_ratio),                                          \
-            static_cast<double>(nf),                                                      \
-            nc,                                                                           \
-            symmetrize,                                                                   \
-            normalization_denominator,                                                    \
-            coupling_b0,                                                                  \
-            coupling_lambda_squared,                                                      \
-            coupling_scale_numerator,                                                     \
-            coupling_log_mu0_term                                                        \
-        )
+    const auto launch_summaries = [&](auto coupling_tag) {
+        bk_nlo_vegas_region_summaries_kernel<decltype(coupling_tag)::value>
+            <<<blocks, threads, 0, stream>>>(
+            r.data_ptr<float>(),
+            edges.data_ptr<float>(),
+            bounds_lower.data_ptr<float>(),
+            bounds_width.data_ptr<float>(),
+            bin_index.data_ptr<int64_t>(),
+            random.data_ptr<float>(),
+            volume.data_ptr<float>(),
+            r_grid.data_ptr<float>(),
+            log_grid.data_ptr<float>(),
+            a.data_ptr<float>(),
+            b.data_ptr<float>(),
+            c.data_ptr<float>(),
+            d.data_ptr<float>(),
+            r_grid64.data_ptr<double>(),
+            log_grid64.data_ptr<double>(),
+            a64.data_ptr<double>(),
+            b64.data_ptr<double>(),
+            c64.data_ptr<double>(),
+            d64.data_ptr<double>(),
+            absolute_weight.data_ptr<float>(),
+            regular_block_sum.data_ptr<double>(),
+            regular_block_square.data_ptr<double>(),
+            sensitive_block_sum.data_ptr<double>(),
+            sensitive_block_square.data_ptr<double>(),
+            k2_block_sum.data_ptr<double>(),
+            kf_block_sum.data_ptr<double>(),
+            samples,
+            r_grid64.numel(),
+            static_cast<float>(sensitive_ratio),
+            static_cast<double>(nf),
+            nc,
+            symmetrize,
+            normalization_denominator,
+            coupling_b0,
+            coupling_lambda_squared,
+            coupling_scale_numerator,
+            coupling_log_mu0_term
+        );
+    };
+    // Select one compiled specialization per launch, outside the sample evaluation.
     if (parent_coupling) {
-        LAUNCH_BK_NLO_SUMMARIES(true);
+        launch_summaries(std::true_type{});
     } else {
-        LAUNCH_BK_NLO_SUMMARIES(false);
+        launch_summaries(std::false_type{});
     }
-    #undef LAUNCH_BK_NLO_SUMMARIES
     bk_nlo_vegas_region_totals_kernel<<<1, 512, 0, stream>>>(
         regular_block_sum.data_ptr<double>(),
         regular_block_square.data_ptr<double>(),
@@ -1455,98 +1074,10 @@ std::vector<torch::Tensor> bk_nlo_mixed_vegas_summaries(
 
 }  // namespace
 
-
-std::vector<torch::Tensor> bk_nlo_shared_estimates64(
-    torch::Tensor parents,
-    torch::Tensor unit_points,
-    torch::Tensor edges,
-    torch::Tensor r_grid64,
-    torch::Tensor log_grid64,
-    torch::Tensor a64,
-    torch::Tensor b64,
-    torch::Tensor c64,
-    torch::Tensor d64,
-    double window_lower,
-    double window_width,
-    bool two_centres,
-    bool all_placements,
-    bool s_from_n,
-    bool return_sample_weights,
-    bool parent_coupling,
-    int64_t nf,
-    double nc,
-    bool symmetrize,
-    double normalization_denominator,
-    double coupling_b0,
-    double coupling_lambda_squared,
-    double coupling_scale_numerator,
-    double coupling_log_mu0_term,
-    double fixed_alpha
-) {
-    for (const auto& tensor : {parents, unit_points, edges, r_grid64, log_grid64, a64, b64, c64, d64}) {
-        TORCH_CHECK(
-            tensor.is_cuda() && tensor.scalar_type() == torch::kFloat64 && tensor.is_contiguous(),
-            "shared estimator tensors must be contiguous CUDA float64"
-        );
-        TORCH_CHECK(tensor.device() == parents.device(), "all tensors must use one CUDA device");
-    }
-    TORCH_CHECK(parents.dim() == 1 && parents.numel() > 0 && parents.numel() <= 65535, "invalid parents");
-    TORCH_CHECK(unit_points.dim() == 2 && unit_points.size(1) == 4, "unit_points must be [n, 4]");
-    TORCH_CHECK(edges.sizes() == torch::IntArrayRef({4, 33}), "edges must be [4, 33]");
-    TORCH_CHECK(window_width > 0.0, "window width must be positive");
-    TORCH_CHECK(nf == 0 || nf == 3, "shared estimator requires NF=0 or NF=3");
-    const int samples = static_cast<int>(unit_points.size(0));
-    const int rows = static_cast<int>(parents.numel());
-    auto sums = torch::zeros({rows, 3}, parents.options());
-    torch::Tensor sample_weights;
-    if (return_sample_weights) {
-        sample_weights = torch::empty({rows, samples}, parents.options().dtype(torch::kFloat32));
-    }
-    constexpr int threads = 128;
-    const dim3 blocks((samples + threads - 1) / threads, rows);
-    const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-    float* weights_ptr = return_sample_weights ? sample_weights.data_ptr<float>() : nullptr;
-#define NLO_SHARED_LAUNCH(PARENT, TWO, FROM_N)                                           \
-    bk_nlo_shared_estimates64_kernel<PARENT, TWO, FROM_N><<<blocks, threads, 0, stream>>>( \
-        parents.data_ptr<double>(), unit_points.data_ptr<double>(), edges.data_ptr<double>(), \
-        r_grid64.data_ptr<double>(), log_grid64.data_ptr<double>(), a64.data_ptr<double>(), \
-        b64.data_ptr<double>(), c64.data_ptr<double>(), d64.data_ptr<double>(),          \
-        sums.data_ptr<double>(), weights_ptr, samples,                                    \
-        static_cast<int>(r_grid64.numel()), all_placements, window_lower, window_width,   \
-        static_cast<double>(nf), nc, symmetrize, normalization_denominator, coupling_b0,  \
-        coupling_lambda_squared, coupling_scale_numerator, coupling_log_mu0_term, fixed_alpha)
-    if (s_from_n) {
-        if (parent_coupling) {
-            if (two_centres) { NLO_SHARED_LAUNCH(true, true, true); } else { NLO_SHARED_LAUNCH(true, false, true); }
-        } else {
-            if (two_centres) { NLO_SHARED_LAUNCH(false, true, true); } else { NLO_SHARED_LAUNCH(false, false, true); }
-        }
-    } else {
-        if (parent_coupling) {
-            if (two_centres) { NLO_SHARED_LAUNCH(true, true, false); } else { NLO_SHARED_LAUNCH(true, false, false); }
-        } else {
-            if (two_centres) { NLO_SHARED_LAUNCH(false, true, false); } else { NLO_SHARED_LAUNCH(false, false, false); }
-        }
-    }
-#undef NLO_SHARED_LAUNCH
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    sums.div_(static_cast<double>(samples));
-    if (return_sample_weights) {
-        return {sums, sample_weights};
-    }
-    return {sums};
-}
-
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
-    module.def("set_active_nf", &set_active_nf, "Configure the active-flavour coupling");
-    module.def(
-        "bk_nlo_shared_estimates64",
-        &bk_nlo_shared_estimates64,
-        "Shared-point float64 K2+Kf estimates for all parents"
-    );
     module.def(
         "bk_nlo_mixed_vegas_summaries",
         &bk_nlo_mixed_vegas_summaries,
-        "Disjoint float32 regular and float64 sensitive NLO BK Vegas summaries"
+        "Mixed-precision NLO BK Vegas with float64 statistical summaries"
     );
 }

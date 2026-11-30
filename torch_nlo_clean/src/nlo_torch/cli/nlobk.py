@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 
 import torch
 
@@ -22,13 +23,17 @@ from nlo_torch.dipole.table import save_bk_table
 def main(argv: list[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
+    if args.ic_data and args.C2 is None:
+        parser.error(
+            "--C2 is required with --ic-data; use the value fitted with that initial condition"
+        )
     device = torch.device(args.device)
     dtype = torch.float32 if args.dtype == "float32" else torch.float64
     if device.type == "mps" and not torch.backends.mps.is_available():
         parser.error("MPS is not available on this machine; pass --device cpu")
 
     initial_condition = (
-        ICDataFile(args.ic_data, x0=args.x0, device=device, dtype=dtype)
+        ICDataFile(args.ic_data, x0=args.x0, device=device, dtype=torch.float64)
         if args.ic_data
         else MV(
             qs0sqr=args.qs0sqr,
@@ -39,11 +44,23 @@ def main(argv: list[str] | None = None) -> int:
         )
     )
     fixed = args.rc_lo == "fixed"
+    minr = args.minr
+    if minr is None:
+        minr = initial_condition.min_r if args.ic_data else BKConfig().MINR
+    rpoints = args.rpoints
+    if rpoints is None:
+        if args.ic_data:
+            source_span = math.log(initial_condition.max_r / initial_condition.min_r)
+            target_span = math.log(args.maxr / minr) if 0 < minr < args.maxr else 0
+            rpoints = max(2, round((initial_condition.r.numel() - 1) * target_span / source_span))
+        else:
+            rpoints = BKConfig().RPOINTS
     config = BKConfig(
         NF=args.nf,
+        ACTIVE_NF=args.active_nf,
         MAXR=args.maxr,
-        MINR=args.minr,
-        RPOINTS=args.rpoints,
+        MINR=minr,
+        RPOINTS=rpoints,
         MCINTPOINTS=args.mcintpoints,
         DE_SOLVER_STEP=args.step,
         FIXED_AS=args.fixed_alpha_s,
@@ -57,9 +74,7 @@ def main(argv: list[str] | None = None) -> int:
         KSUB=args.Ksub,
         KINEMATICAL_CONSTRAINT=args.kinematical_constraint,
         EULER_METHOD=args.euler,
-        C2=args.C2,
-        ACTIVE_NF=args.active_nf,
-        NF_WIDTH=args.nf_width,
+        C2=1.0 if args.C2 is None else args.C2,
     )
 
     if args.dndy:
@@ -99,22 +114,31 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--rc-lo", choices=tuple(_RC_LO), default="balitsky")
     parser.add_argument("--rc-nlo", choices=tuple(_RC_NLO), default="smallest")
     parser.add_argument("--resum-rc", choices=tuple(_RESUM_RC), default="smallest")
-    parser.add_argument("--integration", choices=tuple(_INTEGRATION), default="vegas")
-    parser.add_argument("--nf", type=int, choices=(0, 3, 5), default=3)
-    parser.add_argument("--C2", type=float, default=1.0)
+    parser.add_argument("--integration", choices=tuple(_INTEGRATION), default="shared")
+    parser.add_argument("--nf", type=int, choices=(0, 3, 4, 5), default=3)
     parser.add_argument(
         "--active-nf",
         action="store_true",
-        help="smooth nf=3->4->5 running coupling (charm/bottom thresholds)",
+        help="Z-pole alpha_s with 3/4/5 flavors at 1.4/4.18 GeV (logistic ln-r width 0.25)",
     )
     parser.add_argument(
-        "--nf-width", type=float, default=0.25, help="active-nf step width in ln r"
+        "--C2",
+        type=float,
+        help="fitted coupling scale; required for --ic-data, defaults to 1 for analytic MV",
     )
     parser.add_argument("--fixed-alpha-s", type=float, default=0.2)
     parser.add_argument("--Ksub", type=float, default=0.65)
-    parser.add_argument("--minr", type=float, default=1e-6)
-    parser.add_argument("--maxr", type=float, default=30.0)
-    parser.add_argument("--rpoints", type=int, default=100)
+    parser.add_argument(
+        "--minr",
+        type=float,
+        help="minimum radius; defaults to the initial table's minimum, or 1e-6 for MV",
+    )
+    parser.add_argument("--maxr", type=float, default=1000.0)
+    parser.add_argument(
+        "--rpoints",
+        type=int,
+        help=("radial intervals; preserve the initial table's log density by default; 100 for MV"),
+    )
     parser.add_argument("--mcintpoints", type=int, default=100_000)
     parser.add_argument("--step", type=float, default=0.2)
     parser.add_argument("--euler", action="store_true")
@@ -122,8 +146,13 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--nolimit", action="store_true")
     parser.add_argument("--dndy", action="store_true")
     parser.add_argument("--seed", type=int)
-    parser.add_argument("--device", default="mps")
-    parser.add_argument("--dtype", choices=("float32", "float64"), default="float32")
+    parser.add_argument("--device", default="cpu")
+    parser.add_argument(
+        "--dtype",
+        choices=("float32", "float64"),
+        default="float64",
+        help="float64 evolution state; float32 is accepted for compatibility and promoted",
+    )
     return parser
 
 
@@ -153,6 +182,7 @@ _RESUM_RC = {
     "fixed": ResummationCoupling.RESUM_RC_FIXED,
 }
 _INTEGRATION = {
+    "shared": IntegrationMethod.SHARED_SOBOL,
     "vegas": IntegrationMethod.VEGAS,
     "miser": IntegrationMethod.MISER,
     "multiple": IntegrationMethod.MULTIPLE,

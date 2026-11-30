@@ -149,6 +149,7 @@ def _persistent_k1_supported(config: BKConfig) -> bool:
         and config.RESUM_RC is ResummationCoupling.RESUM_RC_SMALLEST
         and config.Order is BKOrder.NLO_RESUM_DLOG_SLOG
         and config.NF <= 3
+        and not config.ACTIVE_NF
         and config.RINTPOINTS <= 85
         and config.THETAINTPOINTS <= 85
     )
@@ -159,6 +160,7 @@ def _fixed_k1_supported(config: BKConfig) -> bool:
 
     return (
         _persistent_k1_supported(config)
+        and config.RPOINTS == 100
         and config.RINTPOINTS == 85
         and config.THETAINTPOINTS == 85
         and config.INTACCURACY == 0.001
@@ -311,6 +313,28 @@ def rapidity_derivative_nlo(
     if r.numel() != 1:
         raise ValueError("rapidity_derivative_nlo requires one parent r")
 
+    if config.INTMETHOD_NLO is IntegrationMethod.SHARED_SOBOL:
+        from nlo_torch.bk.shared import SharedNLOState
+
+        state = SharedNLOState(seed=seed)
+        grid64 = r_grid.double()
+        spline64 = sensitive_interpolator_S
+        if spline64 is None:
+            if interpolator_S._spline.x.dtype is torch.float64:
+                spline64 = interpolator_S
+            else:
+                spline = interpolator_S._spline
+                spline64 = LogLogSpline.from_coefficients(
+                    *(getattr(spline, name).double() for name in ("x", "a", "b", "c", "d"))
+                )
+        value = state.estimate(r.reshape(1).double(), grid64, spline64, config)[0]
+        error = state.last_error[0]
+        placements = 4 if config.SHARED_TWO_CENTRES and config.SHARED_ALL_PLACEMENTS else 1
+        n_eval = config.MCINTPOINTS * placements
+        return IntegralResult(
+            value, error, n_eval, bool(error <= config.MCINTACCURACY * value.abs()), seed
+        )
+
     if config.INTMETHOD_NLO is IntegrationMethod.MULTIPLE:
         minlnr = torch.log(0.5 * r_grid[0])
         maxlnr = torch.log(2 * r_grid[-1])
@@ -338,8 +362,13 @@ def rapidity_derivative_nlo(
         config.CUDA_FUSION
         and bounds.is_cuda
         and bounds.dtype is torch.float32
-        and config.RC_NLO in {RunningCouplingNLO.PARENT_NLO, RunningCouplingNLO.SMALLEST_NLO}
+        and config.RC_NLO
+        in {
+            RunningCouplingNLO.PARENT_NLO,
+            RunningCouplingNLO.SMALLEST_NLO,
+        }
         and config.NF <= 3
+        and not config.ACTIVE_NF
     ):
         if regular_interpolator_N is None:
             raise ValueError("CUDA BK requires the mixed-precision N/S production splines")
@@ -398,7 +427,7 @@ def rapidity_derivative_nlo(
             cuda_mask_fusion=config.CUDA_FUSION,
             cuda_weighted_function=cuda_weighted_function,
             state=vegas_state,
-            reuse_warmup_fraction=config.VEGAS_REUSE_WARMUP_FRACTION,
+            reuse_warmup_fraction=0.0,
             validate_bounds=False,
         )
 
@@ -495,8 +524,15 @@ def _nlo_integrand(
     interpolator_S: LogLogSpline,
     r_grid: torch.Tensor,
     config: BKConfig,
-) -> torch.Tensor:
-    cuda_fusion = config.CUDA_FUSION and z.is_cuda and z.dtype is torch.float32
+    *,
+    return_components: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    cuda_fusion = (
+        config.CUDA_FUSION
+        and not return_components
+        and z.is_cuda
+        and z.dtype is torch.float32
+    )
     if cuda_fusion:
         from nlo_torch.custom_kernels.bk.k2_kf.triton import nlo_geometry_spline_fused
 
@@ -597,15 +633,25 @@ def _nlo_integrand(
     else:
         result = k * dipole
 
+    k2_result = result
+    fermion = torch.zeros_like(result)
     if config.NF > 0:
         assert kernel_f is not None and kernel_f_swap is not None
         dipole_f = S_Y * (S_X2 - S_X)
         dipole_f_swap = S_Y2 * (S_X - S_X2)
         if config.SYMMETRIZE_Z_Z2_INTEGRATION:
-            result = result - (kernel_f * dipole_f + kernel_f_swap * dipole_f_swap) / 2
+            fermion = (kernel_f * dipole_f + kernel_f_swap * dipole_f_swap) / 2
         else:
-            result = result - kernel_f * dipole_f
+            fermion = kernel_f * dipole_f
+        result = result - fermion
 
+    if return_components:
+        scale = (alpha_s * config.NC).square() / (8 * math.pi**4)
+        first, second = k2_result * scale, -fermion * scale
+        return (
+            torch.where(~invalid & torch.isfinite(first), first, torch.zeros_like(first)),
+            torch.where(~invalid & torch.isfinite(second), second, torch.zeros_like(second)),
+        )
     result = result * (alpha_s * config.NC).square() / (8 * math.pi**4)
     valid = ~invalid & torch.isfinite(result)
     return torch.where(valid, result, torch.zeros_like(result))
@@ -784,7 +830,6 @@ def _alpha_s(r: torch.Tensor, config: BKConfig) -> torch.Tensor:
         fixed=fixed,
         fixed_alpha_s=config.FIXED_AS,
         active_nf=config.ACTIVE_NF,
-        nf_width=config.NF_WIDTH,
     )
 
 

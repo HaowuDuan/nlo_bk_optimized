@@ -320,101 +320,6 @@ __device__ float logaddexp(float left, float right) {
     return add_rn(fmaxf(left, right), log1pf(expf(-fabsf(subtract_rn(left, right)))));
 }
 
-
-// Active-flavour running coupling (disabled by default). When enabled, the
-// smoothly frozen nf=3,4,5 couplings with nf-matched Lambda are blended with
-// logistic steps in ln Q^2 = ln(scale_numerator / r^2) at the charm and bottom
-// thresholds. Set from the host with set_active_nf before kernel launches.
-struct ActiveNfConstants {
-    int enabled;
-    double log_charm_mass_squared;
-    double log_bottom_mass_squared;
-    double inverse_two_width;
-    double log_lambda_squared[3];
-    double b0[3];
-};
-
-__constant__ ActiveNfConstants active_nf_constants;
-
-__device__ __forceinline__ double active_nf_alpha_s64(
-    double distance,
-    double scale_numerator,
-    double log_mu0_term
-) {
-    const ActiveNfConstants& p = active_nf_constants;
-    const double log_q2 = log(scale_numerator / (distance * distance));
-    double alpha[3];
-    #pragma unroll
-    for (int index = 0; index < 3; ++index) {
-        const double right = 5.0 * (log_q2 - p.log_lambda_squared[index]);
-        const double maximum = fmax(log_mu0_term, right);
-        const double log_argument =
-            0.2 * (maximum + log1p(exp(-fabs(log_mu0_term - right))));
-        alpha[index] = 1.0 / (p.b0[index] * log_argument);
-    }
-    const double w_c =
-        1.0 / (1.0 + exp(-(log_q2 - p.log_charm_mass_squared) * p.inverse_two_width));
-    const double w_b =
-        1.0 / (1.0 + exp(-(log_q2 - p.log_bottom_mass_squared) * p.inverse_two_width));
-    return (1.0 - w_c) * alpha[0] + w_c * ((1.0 - w_b) * alpha[1] + w_b * alpha[2]);
-}
-
-__device__ __forceinline__ float active_nf_alpha_s32(
-    float distance,
-    float scale_numerator,
-    float log_mu0_term
-) {
-    const ActiveNfConstants& p = active_nf_constants;
-    const float log_q2 = logf(scale_numerator / (distance * distance));
-    float alpha[3];
-    #pragma unroll
-    for (int index = 0; index < 3; ++index) {
-        const float right =
-            5.0f * (log_q2 - static_cast<float>(p.log_lambda_squared[index]));
-        const float maximum = fmaxf(log_mu0_term, right);
-        const float log_argument =
-            0.2f * (maximum + log1pf(expf(-fabsf(log_mu0_term - right))));
-        alpha[index] = 1.0f / (static_cast<float>(p.b0[index]) * log_argument);
-    }
-    const float inverse_two_width = static_cast<float>(p.inverse_two_width);
-    const float w_c = 1.0f / (1.0f + expf(
-        -(log_q2 - static_cast<float>(p.log_charm_mass_squared)) * inverse_two_width));
-    const float w_b = 1.0f / (1.0f + expf(
-        -(log_q2 - static_cast<float>(p.log_bottom_mass_squared)) * inverse_two_width));
-    return (1.0f - w_c) * alpha[0] + w_c * ((1.0f - w_b) * alpha[1] + w_b * alpha[2]);
-}
-
-void set_active_nf(
-    bool enabled,
-    double charm_mass,
-    double bottom_mass,
-    double width,
-    double lambda3,
-    double lambda4,
-    double lambda5,
-    double nc
-) {
-    TORCH_CHECK(!enabled || width > 0, "active-nf width must be positive");
-    ActiveNfConstants host{};
-    host.enabled = enabled ? 1 : 0;
-    host.log_charm_mass_squared = 2.0 * std::log(charm_mass);
-    host.log_bottom_mass_squared = 2.0 * std::log(bottom_mass);
-    host.inverse_two_width = enabled ? 1.0 / (2.0 * width) : 0.0;
-    const double lambdas[3] = {lambda3, lambda4, lambda5};
-    for (int index = 0; index < 3; ++index) {
-        host.log_lambda_squared[index] = 2.0 * std::log(lambdas[index]);
-        host.b0[index] = (11.0 * nc - 2.0 * (3 + index)) / (12.0 * M_PI);
-    }
-    C10_CUDA_CHECK(cudaMemcpyToSymbolAsync(
-        active_nf_constants,
-        &host,
-        sizeof(host),
-        0,
-        cudaMemcpyHostToDevice,
-        at::cuda::getCurrentCUDAStream()
-    ));
-}
-
 __device__ float smooth_alpha_s(
     float distance,
     float b0,
@@ -422,9 +327,6 @@ __device__ float smooth_alpha_s(
     float scale_numerator,
     float log_mu0_term
 ) {
-    if (active_nf_constants.enabled) {
-        return active_nf_alpha_s32(distance, scale_numerator, log_mu0_term);
-    }
     const float distance_squared = multiply_rn(distance, distance);
     const float denominator = multiply_rn(distance_squared, lambda_squared);
     const float scale = multiply_rn(__frcp_rn(denominator), scale_numerator);
@@ -524,6 +426,8 @@ struct K1Parameters64 {
     double coupling_lambda_squared;
     double coupling_scale_numerator;
     double coupling_log_mu0_term;
+    bool active_nf = false;
+    double lambda0 = 0.0, lambda3 = 0.0, lambda4 = 0.0, lambda5 = 0.0;
 };
 
 __device__ double n_spline64(double value, const K1Parameters64& parameters) {
@@ -553,8 +457,27 @@ __device__ double n_spline64(double value, const K1Parameters64& parameters) {
 }
 
 __device__ double smooth_alpha_s64(double distance, const K1Parameters64& parameters) {
-    if (active_nf_constants.enabled) {
-        return active_nf_alpha_s64(distance, parameters.coupling_scale_numerator, parameters.coupling_log_mu0_term);
+    if (parameters.active_nf) {
+        const double log_q = 0.5*log(parameters.coupling_scale_numerator)-log(distance);
+        const double lambdas[3] = {parameters.lambda3, parameters.lambda4, parameters.lambda5};
+        const double q2 = parameters.coupling_scale_numerator/(distance*distance);
+        double branch[3];
+        for (int i=0; i<3; ++i) {
+            const double beta0 = (33-2*(3+i))/(12*M_PI);
+            branch[i] = 1/(beta0*log(q2/(lambdas[i]*lambdas[i])+parameters.lambda0));
+        }
+        const double charm = 1/(1+exp(-(log_q-log(1.4))/0.25));
+        const double bottom = 1/(1+exp(-(log_q-log(4.18))/0.25));
+        const double light = (1-charm)*branch[0]+charm*branch[1];
+        return (1-bottom)*light+bottom*branch[2];
+    }
+    if (parameters.nf > 3) {
+        const double q2 = parameters.coupling_scale_numerator/(distance*distance);
+        const double nf = q2 < 1.3*1.3 ? 3.0 : (q2 < 4.5*4.5 ? 4.0 : 5.0);
+        const double lambda = nf == 3 ? 0.146159 : (nf == 4 ? 0.122944 : 0.0904389);
+        const double log_arg = q2/(lambda*lambda);
+        const double value = 4*M_PI/((11-2*nf/3)*log(log_arg));
+        return log_arg < 1 || value > 1 ? 1.0 : value;
     }
     const double scale = parameters.coupling_scale_numerator /
         (distance * distance * parameters.coupling_lambda_squared);
@@ -565,6 +488,7 @@ __device__ double smooth_alpha_s64(double distance, const K1Parameters64& parame
     return 1.0 / (parameters.coupling_b0 * log_argument);
 }
 
+template <bool parent_lo = false, bool parent_resummation = false>
 __device__ double k1_integrand64(
     double r,
     double z,
@@ -584,23 +508,35 @@ __device__ double k1_integrand64(
     const double dipole = n_x + n_y - n_r - n_x * n_y;
 
     const double alpha_r = smooth_alpha_s64(r, parameters);
-    const double alpha_x = smooth_alpha_s64(safe_x, parameters);
-    const double alpha_y = smooth_alpha_s64(safe_y, parameters);
-    const double alpha_xy_smallest = safe_x <= safe_y ? alpha_x : alpha_y;
-    const double alpha_smallest = fmin(safe_x, safe_y) <= r
-        ? alpha_xy_smallest
-        : alpha_r;
+    double alpha_x = 0.0, alpha_y = 0.0;
+    if constexpr (!parent_lo || !parent_resummation) {
+        alpha_x = smooth_alpha_s64(safe_x, parameters);
+        alpha_y = smooth_alpha_s64(safe_y, parameters);
+    }
+    double resummation_alpha;
+    if constexpr (parent_resummation) {
+        resummation_alpha = alpha_r;
+    } else {
+        const double alpha_xy_smallest = safe_x <= safe_y ? alpha_x : alpha_y;
+        resummation_alpha = fmin(safe_x, safe_y) <= r ? alpha_xy_smallest : alpha_r;
+    }
     const double first = r * r / (safe_x * safe_x * safe_y * safe_y);
-    const double second = (alpha_y / alpha_x - 1.0) / (safe_y * safe_y);
-    const double third = (alpha_x / alpha_y - 1.0) / (safe_x * safe_x);
-    double lo_kernel = parameters.nc / (2.0 * M_PI * M_PI) * alpha_r *
-        (first + second + third);
+    double lo_kernel;
+    if constexpr (parent_lo) {
+        const double ratio_xy = r / (safe_x * safe_y);
+        lo_kernel = parameters.nc * alpha_r / (2.0 * M_PI * M_PI) * ratio_xy * ratio_xy;
+    } else {
+        const double second = (alpha_y / alpha_x - 1.0) / (safe_y * safe_y);
+        const double third = (alpha_x / alpha_y - 1.0) / (safe_x * safe_x);
+        lo_kernel = parameters.nc / (2.0 * M_PI * M_PI) * alpha_r *
+            (first + second + third);
+    }
     lo_kernel = isfinite(lo_kernel) && !invalid ? lo_kernel : 0.0;
 
     const double double_log_argument =
         4.0 * log(safe_x / r) * log(safe_y / r);
     const double as_x = sqrt(
-        alpha_smallest * parameters.nc / M_PI * fabs(double_log_argument)
+        resummation_alpha * parameters.nc / M_PI * fabs(double_log_argument)
     );
     const double bessel = double_log_argument >= 0.0
         ? pytorch_bessel_j1(2.0 * as_x)
@@ -610,7 +546,7 @@ __device__ double k1_integrand64(
     const bool valid_resummation = isfinite(doublelog);
 
     const double min_xy = fmin(safe_x, safe_y);
-    const double alphabar = alpha_smallest * parameters.nc / M_PI;
+    const double alphabar = resummation_alpha * parameters.nc / M_PI;
     const double ratio = r / min_xy;
     const double singlelog_exponent =
         -alphabar * (11.0 / 12.0) * fabs(log(parameters.ksub * ratio * ratio));
@@ -2659,8 +2595,8 @@ std::vector<torch::Tensor> radial_integrals(
 
 }  // namespace
 
+#ifndef NLO_K1_EMBEDDED
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
-    module.def("set_active_nf", &set_active_nf, "Configure the active-flavour coupling");
     module.def("bessel_values", &bessel_values, "K1 J1/I1 CUDA check");
     module.def("theta_integrals", &theta_integrals, "Persistent adaptive K1 theta integrals");
     module.def("fixed_grid_integrals", &fixed_grid_integrals, "Fixed-grid K1 integrals");
@@ -2671,3 +2607,4 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
     );
     module.def("radial_integrals", &radial_integrals, "Persistent adaptive K1 radial integrals");
 }
+#endif

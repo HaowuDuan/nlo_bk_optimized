@@ -57,7 +57,9 @@ class ICDataFile:
             stripped = line.strip()
             if not stripped or stripped.startswith("#"):
                 continue
-            columns = stripped.split()
+            columns = stripped.replace(",", " ").split()
+            if not r_values and [c.lower() for c in columns] in (["r", "n"], ["r", "n(r)"]):
+                continue
             if len(columns) < 2:
                 raise ValueError(f"{self.path}:{line_number} requires two columns: r N")
             try:
@@ -75,6 +77,10 @@ class ICDataFile:
 
         self.r = torch.tensor(r_values, dtype=dtype, device=device)
         self.N = torch.tensor(N_values, dtype=dtype, device=device)
+        if not bool((self.r > 0).all()):
+            raise ValueError(f"{self.path}: radii must be positive")
+        if not bool(((self.N >= 0) & (self.N <= 1)).all()):
+            raise ValueError(f"{self.path}: amplitudes must be finite and in [0,1]")
         self._interpolator = NaturalCubicSpline(self.r, self.N)
 
     @property

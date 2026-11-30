@@ -1,1 +1,0 @@
-"""Validated standalone optimized workloads."""

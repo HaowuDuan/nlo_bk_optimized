@@ -8,3 +8,5 @@ build/
 dist/
 *.ncu-rep
 *.nsys-rep
+.torch_extensions/
+results/

@@ -1,1 +1,1 @@
-"""Command-line workflows for BK evolution and DIS observables."""
+"""Command-line workflows for BK evolution and Fourier transforms."""

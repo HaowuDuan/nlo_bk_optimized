@@ -8,6 +8,7 @@ from pathlib import Path
 import torch
 
 from nlo_torch.bk.config import BKConfig, RunningCouplingNLO
+from nlo_torch.coupling import ACTIVE_NF_SCALES
 from nlo_torch.custom_kernels.extension import load_cuda_extension
 from nlo_torch.numerics.interpolation import LogLogSpline
 
@@ -16,6 +17,85 @@ def _load_bk_extension():
     return load_cuda_extension(
         "nlo_torch_bk_nlo_cuda",
         Path(__file__).with_name("kernel.cu"),
+    )
+
+
+def _load_shared_extension():
+    return load_cuda_extension(
+        "nlo_torch_bk_shared64_cuda",
+        Path(__file__).with_name("shared.cu"),
+    )
+
+
+def prepare_bk_shared64_cuda(
+    unit_points: torch.Tensor,
+    edges: torch.Tensor,
+    config: BKConfig,
+    *,
+    window: tuple[float, float] = (-14.0, 14.0),
+    two_centres: bool = True,
+    all_placements: bool = False,
+) -> torch.Tensor:
+    """Precompute dimensionless geometry and the exact two-centre mixture density."""
+    if config.RC_NLO not in {
+        RunningCouplingNLO.PARENT_NLO,
+        RunningCouplingNLO.SMALLEST_NLO,
+    }:
+        raise ValueError("shared CUDA BK supports parent/smallest coupling")
+    return _load_shared_extension().prepare(
+        unit_points,
+        edges,
+        *window,
+        two_centres,
+        all_placements,
+        config.NF,
+        config.NC,
+    )
+
+
+def bk_nlo_shared_estimates64_cuda(
+    parents: torch.Tensor,
+    r_grid: torch.Tensor,
+    interpolator_s: LogLogSpline,
+    prepared: torch.Tensor,
+    config: BKConfig,
+    *,
+    return_weights: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return shared-sample value/error/K2/Kf vectors and optional training weights.
+
+    All geometry, physics, and reductions are float64. The error is the point-moment
+    diagnostic; independent scrambled replicas are needed for QMC error validation.
+    """
+    if config.RC_NLO not in {
+        RunningCouplingNLO.PARENT_NLO,
+        RunningCouplingNLO.SMALLEST_NLO,
+    }:
+        raise ValueError("shared CUDA BK supports parent/smallest coupling")
+    spline = interpolator_s._spline
+    if r_grid.dtype is not torch.float64 or spline.x.dtype is not torch.float64:
+        raise TypeError("shared BK requires splines built from the float64 master state")
+    return tuple(
+        _load_shared_extension().estimate(
+            parents.contiguous(),
+            prepared,
+            spline.x,
+            spline.a,
+            spline.b,
+            spline.c,
+            spline.d,
+            config.RC_NLO is RunningCouplingNLO.PARENT_NLO,
+            return_weights,
+            config.NF,
+            config.NC,
+            config.SYMMETRIZE_Z_Z2_INTEGRATION,
+            (11 * config.NC - 2 * config.NF) / (12 * math.pi),
+            config.LambdaQCD**2,
+            4 * config.C2,
+            10 * math.log(2.5),
+            config.ACTIVE_NF and config.NF >= 3,
+            *ACTIVE_NF_SCALES,
+        )
     )
 
 
@@ -42,12 +122,7 @@ def bk_nlo_mixed_vegas_summaries_cuda(
     torch.Tensor,
     torch.Tensor,
 ]:
-    """Return histogram weights and double-precision Vegas moments.
-
-    The extension launches a compile-time-specialized CUDA kernel for the
-    selected running-coupling distance.  Integrand evaluation remains mixed
-    precision, while every statistical reduction is float64.
-    """
+    """Return histogram weights and disjoint mixed-precision block moments."""
 
     if (
         config.RC_NLO
@@ -56,6 +131,7 @@ def bk_nlo_mixed_vegas_summaries_cuda(
             RunningCouplingNLO.SMALLEST_NLO,
         }
         or config.NF > 3
+        or config.ACTIVE_NF
     ):
         raise ValueError(
             "mixed Vegas CUDA fusion requires parent or smallest-distance running with NF <= 3"
@@ -67,10 +143,7 @@ def bk_nlo_mixed_vegas_summaries_cuda(
     sensitive_r_grid = getattr(sensitive_interpolator, "_r_grid", None)
     if sensitive_r_grid is None:
         sensitive_r_grid = r_grid.double()
-    from nlo_torch.custom_kernels.bk.active_nf import configure_active_nf
-
-    extension = configure_active_nf(_load_bk_extension(), config)
-    outputs = extension.bk_nlo_mixed_vegas_summaries(
+    outputs = _load_bk_extension().bk_nlo_mixed_vegas_summaries(
         r,
         edges,
         bounds_lower,
@@ -97,72 +170,6 @@ def bk_nlo_mixed_vegas_summaries_cuda(
     return tuple(outputs)
 
 
-def bk_nlo_shared_estimates64_cuda(
-    parents: torch.Tensor,
-    unit_points: torch.Tensor,
-    edges: torch.Tensor,
-    sensitive_interpolator: LogLogSpline,
-    r_grid: torch.Tensor,
-    config: BKConfig,
-    *,
-    window: tuple[float, float] = (-9.0, 9.0),
-    two_centres: bool = True,
-    all_placements: bool = False,
-    s_from_n: bool = False,
-    return_sample_weights: bool = False,
-    fixed_alpha: float = 0.0,
-) -> tuple[torch.Tensor, ...]:
-    """Float64 K2+Kf estimates for all ``parents`` from one shared point set.
-
-    ``unit_points`` is ``[n, 4]`` in ``[0, 1)``; ``edges`` is the ``[4, 33]``
-    importance grid in parent-relative coordinates ``(ln rho1, ln rho2, phi1,
-    phi2)`` with ``ln rho - ln r`` in ``window``. Returns ``[parents, 3]``
-    estimates (total, K2, Kf) and optionally per-sample absolute weights.
-    With ``s_from_n`` the interpolator is the log-log spline of N and the
-    kernel uses S = 1 - N; otherwise it is the log-log spline of S.
-    ``fixed_alpha`` > 0 replaces the running coupling in K2+Kf by that constant.
-    """
-
-    if (
-        config.RC_NLO
-        not in {
-            RunningCouplingNLO.PARENT_NLO,
-            RunningCouplingNLO.SMALLEST_NLO,
-        }
-        or config.NF > 3
-    ):
-        raise ValueError("the shared K2+Kf estimator requires parent or smallest coupling, NF <= 3")
-    from nlo_torch.custom_kernels.bk.active_nf import configure_active_nf
-
-    spline = sensitive_interpolator._spline
-    spline_r_grid = getattr(sensitive_interpolator, "_r_grid", None)
-    if spline_r_grid is None:
-        spline_r_grid = r_grid.double()
-    extension = configure_active_nf(_load_bk_extension(), config)
-    return tuple(
-        extension.bk_nlo_shared_estimates64(
-            parents.double().contiguous(),
-            unit_points.double().contiguous(),
-            edges.double().contiguous(),
-            spline_r_grid.double().contiguous(),
-            spline.x.double().contiguous(),
-            spline.a.double().contiguous(),
-            spline.b.double().contiguous(),
-            spline.c.double().contiguous(),
-            spline.d.double().contiguous(),
-            float(window[0]),
-            float(window[1] - window[0]),
-            two_centres,
-            all_placements,
-            s_from_n,
-            return_sample_weights,
-            config.RC_NLO is RunningCouplingNLO.PARENT_NLO,
-            *_bk_physics_arguments(config),
-            float(fixed_alpha),
-        )
-    )
-
-
 def _bk_physics_arguments(config: BKConfig) -> tuple:
     return (
         config.NF,
@@ -179,4 +186,5 @@ def _bk_physics_arguments(config: BKConfig) -> tuple:
 __all__ = [
     "bk_nlo_mixed_vegas_summaries_cuda",
     "bk_nlo_shared_estimates64_cuda",
+    "prepare_bk_shared64_cuda",
 ]

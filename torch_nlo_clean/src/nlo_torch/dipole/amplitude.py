@@ -19,6 +19,8 @@ class AmplitudeInterpolation(Enum):
 
 @dataclass(frozen=True, slots=True)
 class GBW:
+    """Analytic dipole with Qs0sqr defined at relative Y=0 (x=x0)."""
+
     Qs0sqr: float = 0.1
     lambda_: float = 0.3
     gamma: float = 1.0
@@ -36,8 +38,7 @@ class GBW:
         return self.x0
 
     def dipole_amplitude(self, r: torch.Tensor, Y: torch.Tensor) -> torch.Tensor:
-        Y0 = Y.new_tensor(math.log(1 / self.x0))
-        Yeff = torch.maximum(Y, Y0)
+        Yeff = Y.clamp_min(0)
         Qs2_Y = self.Qs0sqr * torch.exp(self.lambda_ * Yeff)
         arg = torch.pow(r.square() * Qs2_Y, self.gamma) / 4
         return torch.where(torch.abs(arg) < 1e-7, arg, 1 - torch.exp(-arg))
@@ -47,6 +48,8 @@ class GBW:
 
 
 class BKDipole:
+    """Interpolate the stored relative rapidities Y=ln(x0/x) directly."""
+
     def __init__(
         self,
         table: DipoleTable,
@@ -64,9 +67,8 @@ class BKDipole:
         if not bool((relative_grid_error <= 0.01).all()):
             raise ValueError("BKDipole requires a logarithmic r grid")
 
-        Y0 = max(0.0, math.log(1 / table.x0))
         self.table = table
-        self.Y = table.y + table.y.new_tensor(Y0)
+        self.Y = table.y
         self.interpolation = interpolation
         self._interpolator: NaturalCubicSpline | None = None
         self._interpolator_Y = -1.0
@@ -93,23 +95,21 @@ class BKDipole:
         return self._maxr_interpolate
 
     def X0(self) -> float:
-        return 1.0
+        return self.table.x0
 
     def interpolator_initialized(self, Y: torch.Tensor) -> torch.Tensor:
-        near_zero = (torch.abs(Y) < 0.001) & (abs(self._interpolator_Y) < 0.001)
-        denominator = torch.minimum(Y, Y.new_tensor(self._interpolator_Y))
-        safe_denominator = torch.where(denominator != 0, denominator, torch.ones_like(Y))
-        relative_match = (self._interpolator_Y >= 0) & (
-            torch.abs(Y - self._interpolator_Y) / safe_denominator < 0.001
-        )
-        return near_zero | relative_match
+        # Cache identity must not depend on the chosen rapidity origin. In
+        # particular, a small positive Y must not reuse the Y=0 amplitude.
+        return (self._interpolator_Y >= 0) & (Y == Y.new_tensor(self._interpolator_Y))
 
     def initialize_interpolation(self, Y: float | torch.Tensor) -> None:
         Y_value = float(Y.item()) if isinstance(Y, torch.Tensor) else float(Y)
-        if 0 <= Y_value <= self.min_Y:
-            Y_value = self.min_Y
-        if Y_value < 0:
-            raise ValueError(f"cannot initialize interpolation at negative Y={Y_value}")
+        if not math.isfinite(Y_value):
+            raise ValueError("interpolation rapidity must be finite")
+        Y_value = max(Y_value, self.min_Y)
+        upper_tolerance = 8 * torch.finfo(self.table.y.dtype).eps * max(1.0, abs(self.max_Y))
+        if self.max_Y < Y_value <= self.max_Y + upper_tolerance:
+            Y_value = self.max_Y
         if Y_value > self.max_Y:
             raise ValueError(
                 f"cannot initialize interpolation at Y={Y_value}; maximum is {self.max_Y}"
@@ -148,7 +148,9 @@ class BKDipole:
 
         min_Y = self.Y[0]
         max_Y = self.Y[-1]
-        Y = torch.where((Y >= 0) & (Y < min_Y), min_Y, Y)
+        Y = torch.maximum(Y, min_Y)
+        upper_tolerance = 8 * torch.finfo(Y.dtype).eps * max_Y.abs().clamp_min(1)
+        Y = torch.where((Y > max_Y) & (Y <= max_Y + upper_tolerance), max_Y, Y)
         if bool(((Y < min_Y) | (Y > max_Y)).any()):
             raise ValueError(
                 f"Y must lie in [{self.min_Y}, {self.max_Y}] after initial-rapidity freezing"

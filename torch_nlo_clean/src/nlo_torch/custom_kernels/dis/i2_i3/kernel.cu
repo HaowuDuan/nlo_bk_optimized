@@ -6,6 +6,8 @@
 #include <c10/cuda/CUDAException.h>
 #include <torch/extension.h>
 
+#include "../coupling.cuh"
+
 namespace {
 
 constexpr int threads = 128;
@@ -271,6 +273,9 @@ __device__ __forceinline__ float dis_running_coupling(
     float maximum_alpha,
     bool smooth
 ) {
+    if (smooth && active_flavors >= 3) {
+        return nlo_torch_dis::active_nf_alpha_s(4.0F * C2 / r_square);
+    }
     const float b0 = (33.0F - 2.0F * active_flavors) / (12.0F * pi);
     const float scale = 4.0F * C2 / (r_square * square(lambda_qcd));
     if (!smooth) {
@@ -395,6 +400,17 @@ __device__ __forceinline__ float longitudinal_g12_bar_value(
     float y
 );
 
+// d[sqrt(A/B) K1(sqrt(A*B/y))]/dA = -K0(sqrt(A*B/y))/(2*sqrt(y)).
+// Use the midpoint integral of this derivative only when its interval is tiny;
+// subtracting the two O(1) moments there loses the entire barred contribution.
+__device__ __forceinline__ bool small_bar_interval(
+    float A0, float delta, float argument_zero, float argument
+) {
+    return delta <= 1.0e-3F * A0 &&
+        delta / A0 * argument_zero <= 2.0e-3F &&
+        isfinite(argument);
+}
+
 __device__ __forceinline__ LongitudinalMomentsAtNode longitudinal_g_values_paired(
     float Qbar_square,
     float mf_square,
@@ -412,12 +428,10 @@ __device__ __forceinline__ LongitudinalMomentsAtNode longitudinal_g_values_paire
     const float argument = sqrtf(A * B * inverse_y);
     const float argument_zero = sqrtf(A0 * B * inverse_y);
     const BesselK01 K = bessel_k01(argument);
-    const float G12 = 4.0F * omega * inverse_y * inverse_sqrt_y *
-        sqrtf(A / B) * K.K1;
-    const float G12_zero = 4.0F * omega * inverse_y * inverse_sqrt_y *
-        sqrtf(A0 / B) * modified_bessel_k1_forward<float>(argument_zero);
     return {
-        G12 - G12_zero,
+        longitudinal_g12_bar_value(
+            Qbar_square, mf_square, x2_square, x3_square, omega, lambda, y
+        ),
         2.0F * inverse_y * K.K0,
     };
 }
@@ -460,6 +474,11 @@ __device__ __forceinline__ float longitudinal_g12_bar_value(
     const float inverse_sqrt_y = rsqrtf(y);
     const float argument = sqrtf(A * B * inverse_y);
     const float argument_zero = sqrtf(A0 * B * inverse_y);
+    const float delta = y * lambda * mf_square;
+    if (small_bar_interval(A0, delta, argument_zero, argument)) {
+        const float midpoint = sqrtf((A0 + 0.5F * delta) * B * inverse_y);
+        return -2.0F * omega * lambda * mf_square * inverse_y * bessel_k0(midpoint);
+    }
     const float G12 = 4.0F * omega * inverse_y * inverse_sqrt_y *
         sqrtf(A / B) * modified_bessel_k1_forward<float>(argument);
     const float G12_zero = 4.0F * omega * inverse_y * inverse_sqrt_y *
@@ -496,9 +515,19 @@ __device__ __forceinline__ GMomentsAtNode g_values(
     const float K2_zero = K_zero.K0 + 2.0F * K_zero.K1 / argument_zero;
     const float G22 = 8.0F * omega * inverse_y * ratio * K2;
     const float G22_zero = 8.0F * omega * inverse_y * ratio_zero * K2_zero;
+    float G12_bar = G12 - G12_zero;
+    float G22_bar = G22 - G22_zero;
+    const float delta = y * lambda * mf_square;
+    if (small_bar_interval(A0, delta, argument_zero, argument)) {
+        const float midpoint = sqrtf((A0 + 0.5F * delta) * B * inverse_y);
+        const BesselK01 middle = bessel_k01(midpoint);
+        G12_bar = -2.0F * omega * lambda * mf_square * inverse_y * middle.K0;
+        const float midpoint_K1 = midpoint < 1.0e-5F ? 1.0F : midpoint * middle.K1;
+        G22_bar = -4.0F * omega * lambda * mf_square / B * midpoint_K1;
+    }
     return {
-        G22 - G22_zero,
-        G12 - G12_zero,
+        G22_bar,
+        G12_bar,
         4.0F * inverse_sqrt_y * root_ratio * K.K1,
         2.0F * inverse_y * K.K0,
     };
@@ -1126,8 +1155,8 @@ __global__ void dis_nested_gbw_integrand_kernel(
     // Evaluate the outer factor in an otherwise idle thread while quadrature threads evaluate
     // Bessel functions. The two calculations meet only at the final multiplication.
     if (node == blockDim.x - 1) {
-        const float rapidity = logf(Q2 / xbj * z2);
-        const float initial_rapidity = logf(1.0F / x0);
+        const float rapidity = logf(x0 * Q2 / xbj * z2);
+        const float initial_rapidity = 0.0F;
         const float S01 = gbw_S_matrix(
             x01_square, rapidity, Qs0_square, lambda, gamma, initial_rapidity
         );
@@ -1153,7 +1182,7 @@ __global__ void dis_nested_gbw_integrand_kernel(
         const float jacobian = (1.0F - z2_min) * (1.0F - z1 - z2_min) *
             x01 * x02 * square(maxr) * 2.0F * pi;
         const float factor = tripole * jacobian * (alpha * color_factor / pi) / z2;
-        outer_factor = rapidity >= 0.0F && isfinite(factor) ? factor : 0.0F;
+        outer_factor = z2 >= z2_min && isfinite(factor) ? factor : 0.0F;
     }
     __syncthreads();
 
