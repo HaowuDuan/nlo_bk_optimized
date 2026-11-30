@@ -139,8 +139,9 @@ def Kernel_lo(
     )
     subtract = lo_kernel_single_as * singlelog_resum_expansion
     dlog = 0 if config.Order.resum_dlog else 1
+    # Finite NLO term uses the bare dipole geometry, without Balitsky RC ratios.
     k1fin = (
-        lo_kernel
+        lo_kernel_single_as
         * _alpha_s(alphas_scale, config)
         * config.NC
         / (4 * math.pi)
