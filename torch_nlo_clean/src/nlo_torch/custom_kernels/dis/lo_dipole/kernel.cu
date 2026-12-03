@@ -6,6 +6,8 @@
 #include <c10/cuda/CUDAException.h>
 #include <torch/extension.h>
 
+#include "../coupling.cuh"
+
 namespace {
 
 constexpr int threads = 256;
@@ -109,11 +111,9 @@ __device__ __forceinline__ float gbw_amplitude(
     float rapidity,
     float Qs0_square,
     float lambda,
-    float gamma,
-    float x0
+    float gamma
 ) {
-    const float initial_rapidity = logf(1.0F / x0);
-    const float effective_rapidity = fmaxf(rapidity, initial_rapidity);
+    const float effective_rapidity = fmaxf(rapidity, 0.0F);
     const float Qs_square = Qs0_square * expf(lambda * effective_rapidity);
     const float argument = 0.25F * powf(square(r) * Qs_square, gamma);
     return fabsf(argument) < 1.0e-7F ? argument : 1.0F - expf(-argument);
@@ -132,11 +132,10 @@ __device__ __forceinline__ float amplitude(
     float maxr_interpolate,
     float Qs0_square,
     float lambda,
-    float gamma,
-    float x0
+    float gamma
 ) {
     if (amplitude_mode == 0) {
-        return gbw_amplitude(r, rapidity, Qs0_square, lambda, gamma, x0);
+        return gbw_amplitude(r, rapidity, Qs0_square, lambda, gamma);
     }
     return spline_amplitude(r, nodes, a, b, c, d, node_count, maxr_interpolate);
 }
@@ -148,6 +147,9 @@ __device__ __forceinline__ float running_coupling(
     float maximum_alpha,
     bool smooth
 ) {
+    if (smooth && active_flavors >= 3) {
+        return nlo_torch_dis::active_nf_alpha_s(4.0F * C2 / r_square);
+    }
     const float b0 = (33.0F - 2.0F * active_flavors) / (12.0F * pi);
     const float scale = 4.0F * C2 / (r_square * square(lambda_qcd));
     if (!smooth) {
@@ -473,7 +475,7 @@ __global__ void lo_integrand_kernel(
     const float rapidity = fmaxf(logf(x0 / xbj), 0.0F);
     const float dipole = amplitude(
         r, rapidity, amplitude_mode, nodes, a, b, c, d, node_count, maxr_interpolate,
-        Qs0_square, lambda, gamma, x0
+        Qs0_square, lambda, gamma
     );
     const float result = 2.0F * pi * r * maxr * wavefunction * dipole;
     output[index] = isfinite(result) ? result : 0.0F;
@@ -527,10 +529,10 @@ __global__ void dipole_integrand_kernel(
     const float X = mass_dependent_x
         ? (Q2 + 4.0F * square(mf)) / (Q2 + W2)
         : Q2 / (Q2 + W2);
-    const float rapidity = logf(1.0F / X);
+    const float rapidity = logf(x0 / X);
     const float N = amplitude(
         r, rapidity, amplitude_mode, nodes, a, b, c, d, node_count, maxr_interpolate,
-        Qs0_square, lambda, gamma, x0
+        Qs0_square, lambda, gamma
     );
     float impact = 0.0F;
     if (contribution == 0) {

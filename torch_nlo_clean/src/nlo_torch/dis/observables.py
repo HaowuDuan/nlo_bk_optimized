@@ -47,9 +47,12 @@ ZMIN = 1e-6
 Dipole = GBW | BKDipole
 
 
-def evolution_rapidity_qqg(xbj: torch.Tensor, Q2: torch.Tensor, z2: torch.Tensor) -> torch.Tensor:
+def evolution_rapidity_qqg(
+    xbj: torch.Tensor, Q2: torch.Tensor, z2: torch.Tensor, *, x0: float = 1.0
+) -> torch.Tensor:
+    """Relative qqg rapidity; negative values freeze at the initial dipole."""
     W2 = Q2 / xbj
-    return torch.log(W2 * z2 / Q0sqr)
+    return torch.log(x0 * W2 * z2 / Q0sqr)
 
 
 def evolution_rapidity_dipole(
@@ -57,7 +60,10 @@ def evolution_rapidity_dipole(
     Q2: torch.Tensor,
     mf: float,
     heavy_quark_x_scheme: HeavyQuarkX,
+    *,
+    x0: float = 1.0,
 ) -> torch.Tensor:
+    """Return ln(x0/X), with the configured heavy-quark definition of X."""
     W2 = (1 - xbj) * Q2 / xbj
     if heavy_quark_x_scheme is HeavyQuarkX.MassIndependentX:
         X = Q2 / (Q2 + W2)
@@ -65,7 +71,7 @@ def evolution_rapidity_dipole(
         X = (Q2 + 4 * mf**2) / (Q2 + W2)
     else:
         raise ValueError(f"unknown heavy-quark x scheme: {heavy_quark_x_scheme}")
-    return torch.log(1 / X)
+    return torch.log(x0 / X)
 
 
 def z2_lower_bound(xbj: torch.Tensor, Q2: torch.Tensor) -> torch.Tensor:
@@ -114,6 +120,11 @@ def integrand_dip_massive(
     dipole: Dipole,
     config: DISConfig,
 ) -> torch.Tensor:
+    mapping_weight = None
+    if config.cuda_accurate and x.is_cuda and x.dtype is torch.float32:
+        from nlo_torch.dis.accurate import map_dipole_samples
+
+        x, mapping_weight = map_dipole_samples(x, Q2, config.maxr, quark.mass)
     expected_dimensions = {
         (Polarization.L, "Omega_L_const"): 2,
         (Polarization.L, "ab"): 3,
@@ -133,7 +144,7 @@ def integrand_dip_massive(
             dis_dipole_integrand_cuda,
         )
 
-        return dis_dipole_integrand_cuda(
+        result = dis_dipole_integrand_cuda(
             x,
             Q2,
             xbj,
@@ -143,6 +154,7 @@ def integrand_dip_massive(
             dipole,
             config,
         )
+        return result if mapping_weight is None else result * mapping_weight
 
     z1 = ZMIN + x[:, 0] * (1 - 2 * ZMIN)
     x01 = config.maxr * x[:, 1]
@@ -150,7 +162,9 @@ def integrand_dip_massive(
     x01_eval = x01.clamp(min=dipole.min_r, max=dipole.max_r)
     x01sq = x01_eval.square()
     mf = quark.mass
-    Y = evolution_rapidity_dipole(xbj, Q2, mf, config.heavy_quark_x_scheme).expand_as(x01_eval)
+    Y = evolution_rapidity_dipole(
+        xbj, Q2, mf, config.heavy_quark_x_scheme, x0=dipole.X0()
+    ).expand_as(x01_eval)
     N01 = dipole.dipole_amplitude(x01_eval, Y)
 
     if contribution == "Omega_L_const":
@@ -169,7 +183,8 @@ def integrand_dip_massive(
     alphabar = _alpha_s(x01_eval, config) * CF / math.pi
     jacobian = x01 * config.maxr * (1 - 2 * ZMIN)
     result = result * jacobian * alphabar
-    return torch.where(inside_table & torch.isfinite(result), result, torch.zeros_like(result))
+    result = torch.where(inside_table & torch.isfinite(result), result, torch.zeros_like(result))
+    return result if mapping_weight is None else result * mapping_weight
 
 
 def integrand_qgunsub_massive(
@@ -196,10 +211,10 @@ def integrand_qgunsub_massive(
     phix0102 = 2 * math.pi * x[:, 4]
     x01sq = x01.square()
     x02sq = x02.square()
-    x21sq = (x01sq + x02sq - 2 * x01 * x02 * torch.cos(phix0102)).clamp_min(0)
+    x21sq = (x01 - x02).square() + 4 * x01 * x02 * torch.sin(phix0102 / 2).square()
     x21 = torch.sqrt(x21sq)
     jacobian = (1 - z2min) * (1 - z1 - z2min) * x01 * x02 * config.maxr**2 * 2 * math.pi
-    Y = evolution_rapidity_qqg(xbj, Q2, z2)
+    Y = evolution_rapidity_qqg(xbj, Q2, z2, x0=dipole.X0())
     Y_eval = Y.clamp_min(0)
     N012 = tripole_amplitude(dipole, x01, x02, x21, Y_eval, config.nc_scheme)
     N01 = dipole.dipole_amplitude(x01, Y_eval)
@@ -247,7 +262,9 @@ def integrand_qgunsub_massive(
         raise ValueError(f"unknown polarization: {polarization}")
 
     result = result * jacobian * alphafac / z2
-    return torch.where((Y >= 0) & torch.isfinite(result), result, torch.zeros_like(result))
+    # The kinematic z2 bound is independent of the rapidity origin. Negative
+    # relative Y freezes the dipole; it does not remove this phase space.
+    return torch.where((z2 >= z2min) & torch.isfinite(result), result, torch.zeros_like(result))
 
 
 def integrand_qg_nested_massive(
@@ -306,10 +323,10 @@ def integrand_qg_nested_massive(
     phix0102 = 2 * math.pi * x[:, 4]
     x01sq = x01.square()
     x02sq = x02.square()
-    x21sq = (x01sq + x02sq - 2 * x01 * x02 * torch.cos(phix0102)).clamp_min(0)
+    x21sq = (x01 - x02).square() + 4 * x01 * x02 * torch.sin(phix0102 / 2).square()
     x21 = torch.sqrt(x21sq)
     jacobian = (1 - z2min) * (1 - z1 - z2min) * x01 * x02 * config.maxr**2 * 2 * math.pi
-    Y = evolution_rapidity_qqg(xbj, Q2, z2)
+    Y = evolution_rapidity_qqg(xbj, Q2, z2, x0=dipole.X0())
     Y_eval = Y.clamp_min(0)
     N012 = tripole_amplitude(dipole, x01, x02, x21, Y_eval, config.nc_scheme)
     r_alpha = running_coupling_scale(x01, x02, x21, config.rc_scheme)
@@ -328,7 +345,7 @@ def integrand_qg_nested_massive(
     )
     impact_factor = I2 if contribution == "I2" else I3
     result = N012 * impact_factor * jacobian * alphafac / z2
-    return torch.where((Y >= 0) & torch.isfinite(result), result, torch.zeros_like(result))
+    return torch.where((z2 >= z2min) & torch.isfinite(result), result, torch.zeros_like(result))
 
 
 def photon_proton_cross_section_LO_d2b(
@@ -342,6 +359,8 @@ def photon_proton_cross_section_LO_d2b(
     batch_size: int = 65_536,
 ) -> IntegralResult:
     _validate_kinematics(Q2, xbj)
+    if config.cuda_accurate and Q2.is_cuda and Q2.dtype is torch.float32:
+        quadrature_points = max(128, quadrature_points)
     use_custom = _custom_dis_supported(Q2, config)
     Y = max(math.log(dipole.X0() / float(xbj.item())), 0.0)
     if isinstance(dipole, BKDipole):
@@ -361,6 +380,11 @@ def photon_proton_cross_section_LO_d2b(
         from nlo_torch.custom_kernels.quadrature import unit_tensor_gauss_legendre_cuda
 
         def cuda_function(x: torch.Tensor) -> torch.Tensor:
+            if config.cuda_accurate:
+                from nlo_torch.dis.accurate import map_dipole_samples
+
+                mapped, weight = map_dipole_samples(x, Q2, config.maxr)
+                return dis_lo_integrand_cuda(mapped, Q2, xbj, polarization, dipole, config) * weight
             return dis_lo_integrand_cuda(x, Q2, xbj, polarization, dipole, config)
 
         value, error, n_eval = unit_tensor_gauss_legendre_cuda(
@@ -396,6 +420,8 @@ def sigma_dip_d2b(
     seed: int = 0,
 ) -> IntegralResult:
     _validate_kinematics(Q2, xbj)
+    if config.cuda_accurate and Q2.is_cuda and Q2.dtype is torch.float32:
+        quadrature_points = max(128, quadrature_points)
     use_custom = _custom_dis_supported(Q2, config)
     contributions = (
         (("Omega_L_const", 2), ("ab", 3), ("cd", 4))
@@ -467,6 +493,11 @@ def sigma_qg_d2b(
     seed: int = 0,
 ) -> IntegralResult:
     _validate_kinematics(Q2, xbj)
+    if (config.cuda_accurate and Q2.is_cuda and Q2.dtype is torch.float32
+            and isinstance(dipole, BKDipole) and config.cuda_nested and config.maxeval >= 1024):
+        from nlo_torch.dis.accurate import bk_qg_scrambled_sobol
+
+        return bk_qg_scrambled_sobol(Q2, xbj, polarization, dipole, config, seed=seed)
     if _fixed_sobol_supported(Q2, dipole, config):
         from nlo_torch.dis.fixed_sobol import (
             gbw_qg_fixed_sobol,

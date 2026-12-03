@@ -68,6 +68,7 @@ def main(argv: list[str] | None = None) -> int:
         maxeval=args.mcintpoints,
         epsrel=args.epsrel,
         cuda_nested_points=args.cuda_nested_points,
+        cuda_accurate=args.accurate,
         quarks=(light, charm),
     )
     integration_options = {
@@ -159,7 +160,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", default="mps")
     parser.add_argument("--dtype", choices=("float32", "float64"), default="float32")
-    parser.add_argument("--cuda-nested-points", type=int, default=48)
+    parser.add_argument("--cuda-nested-points", type=int)
+    parser.add_argument(
+        "--accurate", action="store_true", help="endpoint maps and correlated Sobol"
+    )
     parser.add_argument("--no-header", action="store_true")
     return parser
 

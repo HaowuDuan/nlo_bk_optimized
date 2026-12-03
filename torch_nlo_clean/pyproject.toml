@@ -5,23 +5,27 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "nlo-torch"
 version = "0.1.0"
-description = "PyTorch implementation of NLO BK evolution and NLO DIS observables"
+description = "GPU NLO BK evolution, Fourier-Bessel transforms and relative-rapidity DIS"
 requires-python = ">=3.12,<3.14"
 dependencies = [
     "ninja>=1.11,<2",
     "numpy>=2,<3",
     "torch>=2.6,<3",
+    "scipy>=1.12,<2",
 ]
 
 [project.scripts]
 nlo-bk = "nlo_torch.cli.nlobk:main"
+nlo-dipole = "nlo_torch.cli.dipole:main"
 nlo-dis = "nlo_torch.cli.nlodis:main"
+nlo-momentum = "nlo_torch.cli.momentum:main"
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8,<10",
     "ruff>=0.9,<1",
 ]
+plots = ["matplotlib>=3.8,<4"]
 
 [tool.ruff]
 line-length = 100
@@ -40,6 +44,7 @@ where = ["src"]
 "nlo_torch.custom_kernels" = ["*.cu"]
 "nlo_torch.custom_kernels.bk.k1" = ["*.cu"]
 "nlo_torch.custom_kernels.bk.k2_kf" = ["*.cu"]
+"nlo_torch.custom_kernels.dis" = ["*.cuh"]
 "nlo_torch.custom_kernels.dis.i1" = ["*.cu"]
 "nlo_torch.custom_kernels.dis.i2_i3" = ["*.cu"]
 "nlo_torch.custom_kernels.dis.lo_dipole" = ["*.cu"]
@@ -52,5 +57,4 @@ markers = [
     "unit: formula and numerical primitive tests",
     "parity: fixed C++ reference comparisons",
     "integration: integrated physics-path tests",
-    "e2e: BK-to-DIS workflow tests",
 ]

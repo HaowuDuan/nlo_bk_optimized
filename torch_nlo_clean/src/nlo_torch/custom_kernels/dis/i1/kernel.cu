@@ -7,6 +7,8 @@
 #include <c10/cuda/CUDAException.h>
 #include <torch/extension.h>
 
+#include "../coupling.cuh"
+
 namespace {
 
 constexpr int threads = 128;
@@ -388,6 +390,9 @@ __device__ __forceinline__ scalar_t running_coupling(
     scalar_t maximum_alpha,
     bool smooth
 ) {
+    if (smooth && active_flavors >= 3) {
+        return nlo_torch_dis::active_nf_alpha_s(scalar_t(4) * C2 / r_square);
+    }
     const scalar_t b0 = (scalar_t(33) - scalar_t(2 * active_flavors)) /
         (scalar_t(12) * scalar_t(pi));
     const scalar_t scale = scalar_t(4) * C2 /
@@ -486,8 +491,8 @@ __device__ __forceinline__ scalar_t evaluate_sample(
         impact = longitudinal_impacts(Q2, mf_square, z1, z2, x01_square, geometry);
     }
 
-    const scalar_t rapidity = device_log(Q2 / xbj * z2);
-    const scalar_t initial_rapidity = device_log(scalar_t(1) / x0);
+    const scalar_t rapidity = device_log(x0 * Q2 / xbj * z2);
+    const scalar_t initial_rapidity = scalar_t(0);
     const scalar_t N01 = gbw_amplitude(
         x01_square, rapidity, Qs0_square, lambda, gamma, initial_rapidity
     );
@@ -515,7 +520,7 @@ __device__ __forceinline__ scalar_t evaluate_sample(
         (scalar_t(1) - z1 - z2_min) * x01 * x02 * square(maxr) * scalar_t(2.0 * pi);
     const scalar_t result = (N01 * impact.dipole + tripole * impact.tripole) *
         jacobian * (alpha * scalar_t(color_factor) / scalar_t(pi)) / z2;
-    return rapidity >= scalar_t(0) && isfinite(result) ? result : scalar_t(0);
+    return z2 >= z2_min && isfinite(result) ? result : scalar_t(0);
 }
 
 template <bool transverse>

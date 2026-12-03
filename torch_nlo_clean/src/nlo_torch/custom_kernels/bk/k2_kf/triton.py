@@ -742,10 +742,8 @@ def smooth_alpha_s_fused(r: torch.Tensor, config: BKConfig) -> torch.Tensor:
 
     if not r.is_cuda or r.dtype is not torch.float32 or r.ndim != 1 or not r.is_contiguous():
         raise ValueError("the fused smooth BK coupling requires contiguous CUDA float32 values")
-    if config.ACTIVE_NF:
-        raise ValueError("the fused smooth BK coupling does not implement ACTIVE_NF")
-    if config.NF > 3:
-        raise ValueError("the fused smooth BK coupling supports NF <= 3")
+    if config.NF > 3 or config.ACTIVE_NF:
+        raise ValueError("the fused smooth BK coupling requires NF <= 3 and ACTIVE_NF=False")
 
     output = torch.empty_like(r)
     elements = r.numel()
@@ -978,7 +976,11 @@ def nlo_integrand_fused(
         raise ValueError("NLO BK integrand inputs must be contiguous")
     fuse_smooth_alpha = alpha_s is None
     if fuse_smooth_alpha:
-        if config.RC_NLO is not RunningCouplingNLO.SMALLEST_NLO or config.NF > 3:
+        if (
+            config.RC_NLO is not RunningCouplingNLO.SMALLEST_NLO
+            or config.NF > 3
+            or config.ACTIVE_NF
+        ):
             raise ValueError(
                 "inline smooth coupling requires smallest-distance running with NF <= 3"
             )

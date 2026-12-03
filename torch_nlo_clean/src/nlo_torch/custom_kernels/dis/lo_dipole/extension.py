@@ -108,7 +108,7 @@ def dis_dipole_integrand_cuda(
         if config.heavy_quark_x_scheme is HeavyQuarkX.MassDependentX
         else Q2_value / (Q2_value + W2)
     )
-    rapidity = math.log(1.0 / X)
+    rapidity = math.log(dipole.X0() / X)
     return _load_lo_dipole_extension().dis_dipole_integrand(
         samples,
         Q2_value,
@@ -167,7 +167,7 @@ def _amplitude_arguments(
         0.0,
         0.0,
         0.0,
-        1.0,
+        dipole.X0(),
     )
 
 

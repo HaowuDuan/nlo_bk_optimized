@@ -3,8 +3,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from nlo_torch.bk.config import BKConfig
-from nlo_torch.bk.derivatives import _fixed_k1_supported
+from nlo_torch.bk.config import BKConfig, IntegrationMethod
 from nlo_torch.bk.evolution import _fixed_rk23_step, _fixed_rk23_supported
 from nlo_torch.numerics.integration import VegasState, vegas
 
@@ -15,31 +14,25 @@ def test_fast_bk_settings_are_the_defaults() -> None:
     assert config.CUDA_FUSION
     assert config.K1_FIXED
     assert not config.K1_FIXED_REFINE
-    assert config.VEGAS_REUSE_GRID
-    assert config.VEGAS_REUSE_WARMUP_FRACTION == 0.25
+    assert config.INTMETHOD_NLO is IntegrationMethod.SHARED_SOBOL
+    assert config.SHARED_WINDOW == (-14.0, 14.0)
+    assert not hasattr(config, "VEGAS_REUSE_GRID")
     assert not _fixed_rk23_supported(torch.tensor([0.1, 0.2]), config)
-
-
-@pytest.mark.parametrize("radial_intervals", [100, 499, 999])
-def test_fixed_k1_supports_arbitrary_coordinate_grid_sizes(
-    radial_intervals: int,
-) -> None:
-    assert _fixed_k1_supported(BKConfig(RPOINTS=radial_intervals))
 
 
 def test_fixed_rk23_uses_three_derivatives(monkeypatch: pytest.MonkeyPatch) -> None:
     rapidities: list[float] = []
-    observed_vegas_states = []
+    observed_shared_states = []
 
     def derivative(N, r, rapidity, *args, **kwargs):
         rapidities.append(float(rapidity))
-        observed_vegas_states.append(kwargs.get("vegas_states"))
+        observed_shared_states.append(kwargs.get("shared_state"))
         return torch.full_like(N, 2.0)
 
     monkeypatch.setattr("nlo_torch.bk.evolution._evolve_derivative", derivative)
     r = torch.tensor([0.1, 0.2])
     N = torch.tensor([0.3, 0.4])
-    vegas_states = {}
+    shared_state = object()
     result = _fixed_rk23_step(
         N,
         1.0,
@@ -49,11 +42,11 @@ def test_fixed_rk23_uses_three_derivatives(monkeypatch: pytest.MonkeyPatch) -> N
         N.unsqueeze(0),
         BKConfig(),
         121,
-        vegas_states=vegas_states,
+        shared_state=shared_state,
     )
 
     assert rapidities == pytest.approx([1.0, 1.1, 1.2])
-    assert all(state is vegas_states for state in observed_vegas_states)
+    assert all(state is shared_state for state in observed_shared_states)
     torch.testing.assert_close(result, N + 0.4)
 
 

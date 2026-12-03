@@ -111,12 +111,15 @@ class DISConfig:
     epsrel: float = 0.001
     cuda_fusion: bool = True
     cuda_nested: bool = True
-    cuda_nested_points: int = 48
+    cuda_nested_points: int | None = None
+    cuda_accurate: bool = False
     quarks: tuple[Quark, ...] = field(
         default_factory=lambda: (Quark(QuarkType.LIGHT), Quark(QuarkType.C))
     )
 
     def __post_init__(self) -> None:
+        if self.cuda_nested_points is None:
+            object.__setattr__(self, "cuda_nested_points", 128 if self.cuda_accurate else 48)
         if self.maxr <= 0 or self.C2_alpha <= 0:
             raise ValueError("maxr and C2_alpha must be positive")
         if self.max_alpha_s_freeze <= 0 or self.transverse_area <= 0:

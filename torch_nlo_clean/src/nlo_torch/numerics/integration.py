@@ -322,17 +322,18 @@ def vegas(
                             raise ValueError(
                                 "sensitive Vegas summaries must match the regular ones"
                             )
+                        if absolute_weight.dtype is not bounds.dtype:
+                            raise TypeError("Vegas histogram weights must use the bounds dtype")
                         if (
-                            absolute_weight.dtype is not bounds.dtype
-                            or regular_sum.dtype is not torch.float64
+                            regular_sum.dtype is not torch.float64
                             or regular_square.dtype is not torch.float64
-                            or sensitive_sum.dtype is not torch.float64
+                        ):
+                            raise TypeError("regular Vegas summaries must use float64")
+                        if (
+                            sensitive_sum.dtype is not torch.float64
                             or sensitive_square.dtype is not torch.float64
                         ):
-                            raise TypeError(
-                                "mixed Vegas histogram weights must match the bounds dtype and "
-                                "all moments must use float64"
-                            )
+                            raise TypeError("sensitive Vegas summaries must use float64")
                         total = total.double() + regular_sum
                         total_square = total_square.double() + regular_square
                         sensitive_total = sensitive_total + sensitive_sum
@@ -509,6 +510,7 @@ def vegas(
 
         use_buffered_summary = cuda_buffered_summaries and not mixed_precision_iteration
         if mixed_precision_iteration:
+            # Preserve float64 moments through regional combination and estimation.
             total = total + sensitive_total
             total_square = total_square + sensitive_total_square
             estimate = total / iteration_samples

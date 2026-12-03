@@ -28,6 +28,7 @@ class ResummationCoupling(Enum):
 
 
 class IntegrationMethod(Enum):
+    SHARED_SOBOL = auto()
     VEGAS = auto()
     MISER = auto()
     MULTIPLE = auto()
@@ -67,12 +68,14 @@ class BKOrder(Enum):
 class BKConfig:
     NC: float = 3.0
     NF: int = 3
+    # Z-pole-matched alpha_s with logistic 3/4/5 flavors; kernel NF stays configured.
+    ACTIVE_NF: bool = False
     LambdaQCD: float = 0.241
     RINTPOINTS: int = 85
     THETAINTPOINTS: int = 85
     INTACCURACY: float = 0.001
     MCINTACCURACY: float = 0.2
-    MAXR: float = 30.0
+    MAXR: float = 1000.0
     MINR: float = 1e-6
     RPOINTS: int = 100
     MCINTPOINTS: int = 100_000
@@ -83,7 +86,7 @@ class BKConfig:
     RC_LO: RunningCouplingLO = RunningCouplingLO.BALITSKY_LO
     RC_NLO: RunningCouplingNLO = RunningCouplingNLO.SMALLEST_NLO
     RESUM_RC: ResummationCoupling = ResummationCoupling.RESUM_RC_SMALLEST
-    INTMETHOD_NLO: IntegrationMethod = IntegrationMethod.VEGAS
+    INTMETHOD_NLO: IntegrationMethod = IntegrationMethod.SHARED_SOBOL
     FORCE_POSITIVE_N: bool = True
     SYMMETRIZE_Z_Z2_INTEGRATION: bool = True
     DNDY: bool = False
@@ -95,33 +98,36 @@ class BKConfig:
     CUDA_FUSION: bool = True
     K1_FIXED: bool = True
     K1_FIXED_REFINE: bool = False
-    # Carry learned importance grids between related K2/Kf calculations.
-    VEGAS_REUSE_GRID: bool = True
-    # Refresh a reused grid with one quarter of the ordinary warmup.
-    VEGAS_REUSE_WARMUP_FRACTION: float = 0.25
-    # Active-flavour running coupling: blend the nf=3,4,5 couplings with logistic
-    # steps of width NF_WIDTH (in ln r) at the charm and bottom thresholds.
-    # Only alpha_s uses the active nf; explicit Nf factors keep NF.
-    ACTIVE_NF: bool = False
-    NF_WIDTH: float = 0.25
+    SHARED_WINDOW: tuple[float, float] = (-14.0, 14.0)
+    SHARED_TWO_CENTRES: bool = True
+    SHARED_ALL_PLACEMENTS: bool = False
+    SHARED_TRAIN_POINTS: int = 8192
+    SHARED_TRAIN_ROUNDS: int = 3
+    SHARED_TRAIN_STRIDE: int = 8
 
     def __post_init__(self) -> None:
-        if self.NF not in {0, 3, 5}:
-            raise ValueError("NF must be 0, 3, or 5")
+        if self.NF not in {0, 3, 4, 5}:
+            raise ValueError("NF must be 0, 3, 4, or 5")
         if self.MINR <= 0 or self.MAXR <= self.MINR or self.RPOINTS < 2:
             raise ValueError("the BK r grid requires 0 < MINR < MAXR and RPOINTS >= 2")
         if self.RINTPOINTS < 1 or self.THETAINTPOINTS < 1 or self.MCINTPOINTS < 1:
             raise ValueError("integration limits must be positive")
+        if self.INTMETHOD_NLO is IntegrationMethod.SHARED_SOBOL and self.MCINTPOINTS < 2:
+            raise ValueError("shared Sobol integration requires at least two points")
         if self.INTACCURACY <= 0 or self.MCINTACCURACY <= 0:
             raise ValueError("integration accuracies must be positive")
-        if not 0 <= self.VEGAS_REUSE_WARMUP_FRACTION <= 1:
-            raise ValueError("VEGAS_REUSE_WARMUP_FRACTION must lie between zero and one")
+        if self.SHARED_WINDOW[0] >= self.SHARED_WINDOW[1]:
+            raise ValueError("SHARED_WINDOW must be increasing")
+        if (
+            self.SHARED_TRAIN_POINTS < 2
+            or self.SHARED_TRAIN_ROUNDS < 0
+            or self.SHARED_TRAIN_STRIDE < 1
+        ):
+            raise ValueError("invalid shared importance-training settings")
         if self.DE_SOLVER_STEP <= 0:
             raise ValueError("DE_SOLVER_STEP must be positive")
         if self.C2 <= 0 or self.KSUB <= 0:
             raise ValueError("C2 and KSUB must be positive")
-        if self.NF_WIDTH <= 0:
-            raise ValueError("NF_WIDTH must be positive")
 
         fixed_LO = self.RC_LO is RunningCouplingLO.FIXED_LO
         fixed_NLO = self.RC_NLO is RunningCouplingNLO.FIXED_NLO
