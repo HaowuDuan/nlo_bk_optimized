@@ -625,7 +625,7 @@ __device__ double k1_integrand64(
     const double finite_constant =
         67.0 / 9.0 - M_PI * M_PI / 3.0 - 10.0 / 9.0 * parameters.nf / parameters.nc;
     const double k1fin =
-        lo_kernel * alpha_r * parameters.nc / (4.0 * M_PI) * finite_constant;
+        lo_kernel_single_as * alpha_r * parameters.nc / (4.0 * M_PI) * finite_constant;
     const double result = (doublelog * singlelog * lo_kernel - subtract + k1fin) * dipole;
     return invalid || !valid_resummation ? 0.0 : result;
 }
@@ -899,7 +899,7 @@ __device__ float k1_integrand(
         10.0f / 9.0f * parameters.nf / parameters.nc;
     const float k1fin = multiply_rn(
         divide_rn(
-            multiply_rn(multiply_rn(lo_kernel, slice.alpha_r), parameters.nc),
+            multiply_rn(multiply_rn(lo_kernel_single_as, slice.alpha_r), parameters.nc),
             4.0f * static_cast<float>(M_PI)
         ),
         finite_constant
