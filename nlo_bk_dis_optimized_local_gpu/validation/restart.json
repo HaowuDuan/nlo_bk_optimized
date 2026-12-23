@@ -1,0 +1,32 @@
+{
+  "complete_skip_seconds": 0.08847059000981972,
+  "complete_reused": true,
+  "partial_resume_from": 2610,
+  "total": 2640,
+  "resume_seconds": 36.111463308974635,
+  "untouched": [
+    "batch_000000/bk_000000.npz",
+    "batch_000000/current_inputs.npz",
+    "batch_000000/bk.npz",
+    "batch_000000/dis/rep_02.npz",
+    "batch_000000/dis/rep_06.npz",
+    "batch_000000/dis/rep_01.npz",
+    "batch_000000/dis/rep_04.npz",
+    "batch_000000/dis/rep_05.npz",
+    "batch_000000/dis/rep_00.npz",
+    "batch_000000/dis/rep_03.npz"
+  ],
+  "max_absolute_change": {
+    "unit": 3.469446951953614e-18,
+    "MC_error": 5.230428449295305e-19,
+    "FT": 1.734723475976807e-18,
+    "FL": 8.673617379884035e-19,
+    "FT_error": 2.1811098391798234e-19,
+    "FL_error": 1.223962608782464e-19,
+    "C2": 0.0,
+    "N1": 0.0,
+    "r": 0.0,
+    "x0": 0.0
+  },
+  "method_change_rejected": true
+}

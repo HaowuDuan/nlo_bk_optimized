@@ -1,0 +1,47 @@
+{
+  "version": "1.0.1",
+  "environment": "Python 3.12.13 PyTorch 2.14.1+cu130 CUDA 13.0 Triton 3.8.0 NumPy 2.5.4 SciPy 1.18.0",
+  "gpu": "NVIDIA GeForce RTX 5080 sm_120",
+  "manifest": {
+    "input_sha256": "f4cfce7fb25c0e3ba9fc906d40fb856a1a4fb9510dd972101598667da077a081",
+    "rows": 3,
+    "batch": 32,
+    "pack": 3,
+    "end": 12,
+    "points": 500000,
+    "seed": 7,
+    "sampling": "radial",
+    "draws": 17,
+    "method": "rk23",
+    "program_sha256": "03faae8042271b274e38ff24f43ca32ebf6b33c92c82b7f05654819558e816e5"
+  },
+  "run_ids": [
+    3146,
+    3156,
+    3154
+  ],
+  "bk_seconds": 108.12078493402805,
+  "dis_integration_seconds": 88.51425172528252,
+  "comparison": {
+    "unit": {
+      "max_abs": 2.7755575615628914e-17,
+      "max_rel": 4.440892098500626e-16
+    },
+    "FT": {
+      "max_abs": 2.7755575615628914e-17,
+      "max_rel": 4.440892098500626e-16
+    },
+    "FL": {
+      "max_abs": 6.938893903907228e-18,
+      "max_rel": 4.440892098500626e-16
+    },
+    "MC_error": {
+      "max_abs": 4.831475931138529e-18,
+      "max_rel": 5.915268275202834e-13
+    },
+    "N": {
+      "max_abs": 0.0,
+      "max_rel": 0.0
+    }
+  }
+}
