@@ -1,0 +1,7 @@
+# Tested in Python 3.12.13 on Linux x86_64 with CUDA 13.0
+numpy==2.5.4
+scipy==1.18.0
+ninja==1.13.2
+torch==2.14.1
+triton==3.8.0
+setuptools==83.0.0

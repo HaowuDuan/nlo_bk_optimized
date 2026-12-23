@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nlo-bk-dis-local"
+version = "1.0.1"
+readme = "README.md"
+license-files = ["NOTICE.md"]
+description = "FP64 batched NLO BK evolution and shared radial DIS on CUDA"
+requires-python = ">=3.12"
+dependencies = ["setuptools>=77", "numpy>=2,<3", "scipy>=1.12,<2", "ninja>=1.11,<2", "torch>=2.6,<3", "triton>=3,<4"]
+
+[project.optional-dependencies]
+plots = ["matplotlib>=3.8,<4"]
+
+[project.scripts]
+nlo-batch-check = "nlo_batch.check:main"
+nlo-batch-export = "nlo_batch.export:main"
+nlo-batch-dipole = "nlo_batch.dipole:main"
+nlo-batch = "nlo_batch.pipeline:main"
+nlo-batch-bk = "nlo_batch.evolve:main"
+nlo-batch-dis = "nlo_batch.run_shared_dis:main"
+nlo-batch-spectrum = "nlo_batch.spectrum:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+nlo_batch = ["data/*.json", "data/*.npy", "*.cu"]
+"*" = ["*.cu", "*.cuh"]
+
+[tool.ruff]
+line-length = 100
